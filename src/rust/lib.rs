@@ -1,5 +1,7 @@
 use zeroize::Zeroize;
 
+/// Android text-box send: a confirmed contact session, or a refusal.
+pub mod android_chat;
 pub mod backup;
 mod binary_check;
 mod bridges;
