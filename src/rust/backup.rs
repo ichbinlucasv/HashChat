@@ -21,6 +21,8 @@
 //! - **Relay inbox and deposit tokens.** A restored copy would pull or fill
 //!   the same mailbox as the machine that still holds it. Set the relay up
 //!   again after restore.
+//! - **The relay poll interval.** A restored profile stays on manual fetch
+//!   until the user turns the poll on again.
 //! - The save id and the wipe-settings record, which belong to the old machine.
 //!
 //! Extreme posture refuses to export: it keeps no contacts on disk, and a
@@ -76,6 +78,7 @@ fn backup_view(state: &SessionState) -> SessionState {
     s.relay_inbox.clear();
     s.relay_targets.zeroize();
     s.relay_targets.clear();
+    s.relay_poll_secs = 0;
     s.save_id = None;
     s.wipe_settings = None;
     s
@@ -478,10 +481,12 @@ mod tests {
         book.insert("c1", &onion, &"22".repeat(64)).unwrap();
         book.insert("c1", &onion2, &"44".repeat(64)).unwrap();
         s.relay_targets = book.to_bytes();
+        s.relay_poll_secs = 120;
         let file = export_backup(&s, PASS, 9).unwrap();
         assert!(!file.windows(16).any(|w| w == &s.relay_inbox[..16]));
         let (opened, _) = open_backup(&file, PASS).unwrap();
         assert!(opened.relay_inbox.is_empty());
         assert!(opened.relay_targets.is_empty());
+        assert_eq!(opened.relay_poll_secs, 0);
     }
 }

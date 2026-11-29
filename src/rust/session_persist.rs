@@ -53,7 +53,12 @@
 //! the order they were stored. These are bearer tokens for a self-hosted
 //! relay. Extreme saves them empty. A backup leaves them out, same as
 //! ratchet state.
-//! Load accepts v1–v14; save always writes v14. Older blobs load empty deny lists;
+//! v15 = + relay background-poll interval (u32 BE seconds; 0 = off, the
+//! default on a missing or out-of-range value). This is the saved preference
+//! only. The next-due time is not stored, so unlock does not fetch by itself.
+//! Extreme saves 0. A backup saves 0, so a restored profile does not start
+//! polling until the user turns it on again.
+//! Load accepts v1–v15; save always writes v15. Older blobs load empty deny lists;
 //! pre-v6 contacts are treated as **verified** for continuity (new `:add-contact`
 //! entries start unverified). Pre-v7 loads default idle lock to 5 minutes.
 //!
@@ -68,8 +73,8 @@
 //! When [`crate::net_mode::PostureProfile::Extreme`] is set on the session's
 //! [`NetConfig`], [`save_session`] persists **identity + onion + net prefs +
 //! disappear TTL + idle lock timeout + send jitter only**. Contacts, ratchets, pending frames, blocked/muted, and
-//! verified lists, invites, and relay tokens are written as empty (blob stays
-//! v14). Trade-off: smaller
+//! verified lists, invites, and relay tokens are written as empty, and the
+//! relay poll interval is written off (blob stays v15). Trade-off: smaller
 //! at-rest footprint and no multi-session contact/deny/verify continuity — the user
 //! must re-add contacts (and re-block / re-verify if needed) after restart. Tor 1:1
 //! messaging for the **current** process session is unchanged (in-memory
@@ -120,6 +125,7 @@ const BLOB_VERSION_V11: u8 = 11;
 const BLOB_VERSION_V12: u8 = 12;
 const BLOB_VERSION_V13: u8 = 13;
 const BLOB_VERSION_V14: u8 = 14;
+const BLOB_VERSION_V15: u8 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistMode {
@@ -300,6 +306,10 @@ pub struct SessionState {
     /// Deposit targets ([`crate::relay::TargetBook::to_bytes`]), or empty.
     /// Push tokens are in here. Empty under Extreme on disk and in a backup.
     pub relay_targets: Vec<u8>,
+    /// Background relay-poll interval in seconds (`0` = off). v15+. Not a
+    /// token. Extreme and a backup write 0. Out of range loads as 0.
+    #[zeroize(skip)]
+    pub relay_poll_secs: u32,
 }
 
 impl SessionState {
@@ -323,6 +333,7 @@ impl SessionState {
             pending_invites: Vec::new(),
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
+            relay_poll_secs: 0,
         }
     }
 
@@ -347,6 +358,7 @@ impl SessionState {
             pending_invites: Vec::new(),
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
+            relay_poll_secs: 0,
         }
     }
 
@@ -822,6 +834,7 @@ impl SessionState {
             pending_invites: Vec::new(),
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
+            relay_poll_secs: 0,
         }
     }
 
@@ -856,6 +869,7 @@ impl SessionState {
         self.relay_inbox.clear();
         self.relay_targets.zeroize();
         self.relay_targets.clear();
+        self.relay_poll_secs = 0;
     }
 }
 
@@ -930,7 +944,7 @@ pub(crate) fn serialize_blob(state: &SessionState) -> Vec<u8> {
 
 fn serialize_blob_at(state: &SessionState, now_unix: u64) -> Vec<u8> {
     let mut plain = Vec::new();
-    plain.push(BLOB_VERSION_V14);
+    plain.push(BLOB_VERSION_V15);
     plain.extend_from_slice(&state.identity.seed);
     write_len_str(&mut plain, &state.identity.onion);
     write_len_bytes(&mut plain, &state.identity.onion_key);
@@ -1017,6 +1031,10 @@ fn serialize_blob_at(state: &SessionState, now_unix: u64) -> Vec<u8> {
     write_len_bytes(&mut plain, &state.relay_inbox);
     write_len_bytes(&mut plain, &state.relay_targets);
 
+    // background poll interval (v15+). 0 is off.
+    let poll = crate::relay::RelayPoll::from_saved(state.relay_poll_secs).interval_secs();
+    plain.extend_from_slice(&poll.to_be_bytes());
+
     plain
 }
 
@@ -1025,7 +1043,7 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         return Err("empty state blob");
     }
     let ver = plain[0];
-    if !(BLOB_VERSION_V1..=BLOB_VERSION_V14).contains(&ver) {
+    if !(BLOB_VERSION_V1..=BLOB_VERSION_V15).contains(&ver) {
         return Err("bad state blob version");
     }
     if plain.len() < 33 {
@@ -1247,6 +1265,18 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         (Vec::new(), Vec::new())
     };
 
+    // v15: poll interval. Older blobs, and anything outside the legal range, stay off.
+    let relay_poll_secs = if ver >= BLOB_VERSION_V15 {
+        if pos + 4 > plain.len() {
+            return Err("truncated relay poll");
+        }
+        let secs = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        crate::relay::RelayPoll::from_saved(secs).interval_secs()
+    } else {
+        0
+    };
+
     if pos != plain.len() {
         return Err("trailing junk in state blob");
     }
@@ -1270,6 +1300,7 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         pending_invites,
         relay_inbox,
         relay_targets,
+        relay_poll_secs,
     })
 }
 
@@ -3284,6 +3315,37 @@ mod tests {
         session.wipe_memory_secure();
         assert!(session.relay_inbox.is_empty());
         assert!(session.relay_targets.is_empty());
+        assert_eq!(session.relay_poll_secs, 0);
+    }
+
+    #[test]
+    fn relay_poll_interval_roundtrips_and_older_blobs_stay_off() {
+        use crate::net_mode::PostureProfile;
+        let id = LongTermIdentity::from_seed([0x22; 32]);
+        let mut session =
+            SessionState::from_identity(IdentityOnionState::from_identity(&id, "p.onion", vec![]));
+        session.relay_poll_secs = 120;
+        let mut plain = serialize_blob_at(&session, 1_000);
+        assert_eq!(plain[0], BLOB_VERSION_V15);
+        assert_eq!(&plain[plain.len() - 4..], &120u32.to_be_bytes());
+        let loaded = deserialize_blob(&plain).unwrap();
+        assert_eq!(loaded.relay_poll_secs, 120);
+
+        let end = plain.len();
+        plain[end - 4..].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(deserialize_blob(&plain).unwrap().relay_poll_secs, 0);
+        plain[end - 4..].copy_from_slice(&1800u32.to_be_bytes());
+        assert_eq!(deserialize_blob(&plain).unwrap().relay_poll_secs, 1800);
+
+        plain[0] = BLOB_VERSION_V14;
+        plain.truncate(plain.len() - 4);
+        let older = deserialize_blob(&plain).unwrap();
+        assert_eq!(older.relay_poll_secs, 0);
+
+        session.relay_poll_secs = 300;
+        session.net.set_posture(PostureProfile::Extreme);
+        assert_eq!(session.for_disk().relay_poll_secs, 0);
+        assert_eq!(session.relay_poll_secs, 300);
     }
 
     #[test]

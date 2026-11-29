@@ -15,9 +15,12 @@
 //! Fetch walks the profile's own inboxes in that same kind of order. This is
 //! failover, not a copy on every relay.
 //!
-//! What this is not: cover traffic, a background poll, or a promise that the
-//! operator is honest. A relay can drop frames, refuse the queue, or record
-//! timing. A relay that answers FULL or REFUSED has already seen the slot.
+//! What this is not: cover traffic, or a promise that the operator is honest.
+//! A background poll exists, and it is off until the user turns it on. The
+//! wait between polls is a random slice of the chosen interval, which only
+//! blurs the period. The operator still sees that fetches happen. A relay
+//! can drop frames, refuse the queue, or record timing. A relay that answers
+//! FULL or REFUSED has already seen the slot.
 //! If a reply is lost after the relay stored the frame, the next relay may
 //! store a second copy. Delivery is best-effort. Frames expire. The sender
 //! keeps a local copy until a direct Tor send works.
@@ -69,6 +72,20 @@ pub const MAX_RELAYS_PER_CONTACT: usize = 4;
 /// Inboxes one profile fetches. Same cap: more relays means more operators
 /// who can see ciphertext and timing.
 pub const MAX_RELAY_INBOXES: usize = 4;
+
+/// Frames one fetch or one background poll will take, across every inbox.
+pub const RELAY_FETCH_CAP: usize = 8;
+
+/// Shortest background-poll interval. A shorter wait would pile onto the
+/// 20 second connect timeout and tell the operator the profile is online
+/// almost continuously.
+pub const RELAY_POLL_MIN_SECS: u32 = 60;
+
+/// Longest interval `:relay poll` accepts (30 minutes).
+pub const RELAY_POLL_MAX_SECS: u32 = 30 * 60;
+
+/// Interval used by `:relay poll on`.
+pub const RELAY_POLL_DEFAULT_SECS: u32 = 120;
 
 /// Stored inbox book. A single inbox written by an older profile is version 1.
 const INBOX_BOOK_VERSION: u8 = 2;
@@ -784,6 +801,10 @@ impl InboxBook {
         self.inboxes.iter()
     }
 
+    pub fn get(&self, idx: usize) -> Option<&Inbox> {
+        self.inboxes.get(idx)
+    }
+
     /// Add an inbox, or replace the pull token when that relay onion is already stored.
     pub fn insert(&mut self, onion: &str, inbox_hex: &str) -> Result<(), &'static str> {
         let inbox = Inbox::parse(onion, inbox_hex)?;
@@ -889,6 +910,292 @@ fn parse_inbox_book(bytes: &[u8]) -> Result<InboxBook, &'static str> {
         return Err("bad relay inbox");
     }
     Ok(InboxBook { inboxes })
+}
+
+/// One step of a fetch walk. The caller does the socket work and the decrypt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchStep {
+    /// This inbox has nothing more that is still live.
+    Empty,
+    /// A frame was taken and acked.
+    Took,
+    /// This onion did not answer. Later inboxes on the same onion are skipped.
+    Unreachable,
+    /// This inbox answered and refused. Later inboxes are still tried.
+    Refused,
+    /// A frame was taken locally but the ack did not land. This inbox stops.
+    AckFailed,
+    /// The caller asked to stop. No further inbox is contacted.
+    Stop,
+}
+
+/// What a fetch walk did. Counts only: no onions, tokens, or frame bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchWalk {
+    pub took: usize,
+    pub incomplete: bool,
+    pub refused: bool,
+    pub unreachable: bool,
+}
+
+impl FetchWalk {
+    /// Status line for a manual `:relay fetch`.
+    pub fn manual_note(&self) -> String {
+        if self.incomplete {
+            "relay fetch incomplete".into()
+        } else if self.took > 0 {
+            format!("relay fetched {} frame(s)", self.took)
+        } else if self.refused {
+            "relay refused".into()
+        } else if self.unreachable {
+            "relay unreachable".into()
+        } else {
+            "relay inbox empty".into()
+        }
+    }
+
+    /// Status line for a background poll. `None` when every inbox was empty,
+    /// so a quiet mailbox does not write a line on every poll.
+    pub fn poll_note(&self) -> Option<String> {
+        if self.incomplete {
+            Some("relay poll incomplete".into())
+        } else if self.took > 0 {
+            Some(format!("relay poll fetched {} frame(s)", self.took))
+        } else if self.refused {
+            Some("relay poll refused".into())
+        } else if self.unreachable {
+            Some("relay poll unreachable".into())
+        } else {
+            None
+        }
+    }
+}
+
+/// Walk `onions` in order, stopping at `cap` taken frames (never more than
+/// [`RELAY_FETCH_CAP`]). `step` is called again on the same index until it
+/// reports that the inbox is done.
+///
+/// An unreachable onion is not dialed again later in this walk. A refusal or
+/// a failed ack stops that inbox only. [`FetchStep::Stop`] ends the walk.
+pub fn walk_fetches<S, F>(onions: &[S], cap: usize, mut step: F) -> FetchWalk
+where
+    S: AsRef<str>,
+    F: FnMut(usize) -> FetchStep,
+{
+    let cap = cap.min(RELAY_FETCH_CAP);
+    let mut stats = FetchWalk::default();
+    let mut down: Vec<&str> = Vec::new();
+    for (idx, onion) in onions.iter().enumerate() {
+        if stats.took >= cap {
+            break;
+        }
+        let onion = onion.as_ref();
+        if down.contains(&onion) {
+            stats.unreachable = true;
+            continue;
+        }
+        loop {
+            if stats.took >= cap {
+                break;
+            }
+            match step(idx) {
+                FetchStep::Empty => break,
+                FetchStep::Took => stats.took += 1,
+                FetchStep::Unreachable => {
+                    stats.unreachable = true;
+                    down.push(onion);
+                    break;
+                }
+                FetchStep::Refused => {
+                    stats.refused = true;
+                    break;
+                }
+                FetchStep::AckFailed => {
+                    stats.incomplete = true;
+                    break;
+                }
+                FetchStep::Stop => return stats,
+            }
+        }
+    }
+    stats
+}
+
+/// Saved background-poll interval. `0` is off. The next-due time is not saved:
+/// a restored clock must not fetch the moment a profile unlocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayPoll {
+    interval_secs: u32,
+    next_due_ms: Option<u64>,
+}
+
+impl Default for RelayPoll {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl RelayPoll {
+    pub fn off() -> Self {
+        Self {
+            interval_secs: 0,
+            next_due_ms: None,
+        }
+    }
+
+    /// Load a saved interval. Values outside `0` and the legal range become
+    /// off, so a damaged record does not start polling.
+    pub fn from_saved(secs: u32) -> Self {
+        Self {
+            interval_secs: clamp_poll_secs(secs),
+            next_due_ms: None,
+        }
+    }
+
+    pub fn interval_secs(&self) -> u32 {
+        self.interval_secs
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.interval_secs > 0
+    }
+
+    pub fn set_off(&mut self) {
+        self.interval_secs = 0;
+        self.next_due_ms = None;
+    }
+
+    pub fn set_interval(&mut self, secs: u32) -> Result<(), &'static str> {
+        if secs == 0 {
+            self.set_off();
+            return Ok(());
+        }
+        if !(RELAY_POLL_MIN_SECS..=RELAY_POLL_MAX_SECS).contains(&secs) {
+            return Err("relay poll out of range (1m to 30m)");
+        }
+        self.interval_secs = secs;
+        self.next_due_ms = None;
+        Ok(())
+    }
+
+    /// Schedule the next fetch `delay_ms` after `now_ms`. Off stays disarmed.
+    pub fn arm(&mut self, now_ms: u64, delay_ms: u64) {
+        if self.interval_secs == 0 {
+            self.next_due_ms = None;
+            return;
+        }
+        self.next_due_ms = Some(now_ms.saturating_add(delay_ms));
+    }
+
+    pub fn clear_due(&mut self) {
+        self.next_due_ms = None;
+    }
+
+    /// True when an armed poll should start. Off, and a poll that was never
+    /// armed, are not due: unlocking must not fetch by itself.
+    pub fn due(&self, now_ms: u64) -> bool {
+        match self.next_due_ms {
+            Some(at) if self.interval_secs > 0 => now_ms >= at,
+            _ => false,
+        }
+    }
+}
+
+fn clamp_poll_secs(secs: u32) -> u32 {
+    if secs == 0 || (RELAY_POLL_MIN_SECS..=RELAY_POLL_MAX_SECS).contains(&secs) {
+        secs
+    } else {
+        0
+    }
+}
+
+/// Parse `:relay poll` arguments: `on`, `off`, seconds, `Ns`, or `Nm`.
+pub fn parse_poll_token(raw: &str) -> Result<u32, &'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Err("usage: :relay poll [on|off|2m]");
+    }
+    if s == "on" {
+        return Ok(RELAY_POLL_DEFAULT_SECS);
+    }
+    if matches!(s.as_str(), "off" | "0") {
+        return Ok(0);
+    }
+    let secs = if let Ok(n) = s.parse::<u32>() {
+        n
+    } else if let Some(rest) = s.strip_suffix('s') {
+        rest.parse::<u32>().map_err(|_| "bad relay poll")?
+    } else if let Some(rest) = s.strip_suffix('m') {
+        let n: u32 = rest.parse().map_err(|_| "bad relay poll")?;
+        n.checked_mul(60).ok_or("bad relay poll")?
+    } else {
+        return Err("usage: :relay poll [on|off|2m]");
+    };
+    if secs == 0 {
+        return Ok(0);
+    }
+    if !(RELAY_POLL_MIN_SECS..=RELAY_POLL_MAX_SECS).contains(&secs) {
+        return Err("relay poll out of range (1m to 30m)");
+    }
+    Ok(secs)
+}
+
+/// Label for status lines. The lower number is half the interval: each wait
+/// is drawn from that range, so the line is not a promise of a fixed period.
+pub fn format_poll(secs: u32) -> String {
+    let secs = clamp_poll_secs(secs);
+    if secs == 0 {
+        "off".into()
+    } else {
+        format!("{}-{}", format_span(secs / 2), format_span(secs))
+    }
+}
+
+fn format_span(secs: u32) -> String {
+    if secs > 0 && secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Uniform delay in `[interval/2, interval]` milliseconds.
+///
+/// `u32::MAX` from the source, or a long run of biased tail values, uses the
+/// full interval. A failed random source must not make the poll sooner.
+pub fn poll_delay_ms(interval_secs: u32, mut next: impl FnMut() -> u32) -> u64 {
+    let interval_secs = clamp_poll_secs(interval_secs);
+    if interval_secs == 0 {
+        return 0;
+    }
+    let lo = u64::from(interval_secs / 2) * 1000;
+    let hi = u64::from(interval_secs) * 1000;
+    let span = u32::try_from(hi - lo + 1).unwrap_or(u32::MAX);
+    if span <= 1 {
+        return hi;
+    }
+    let zone = u32::MAX - (u32::MAX % span);
+    for _ in 0..64 {
+        let v = next();
+        if v == u32::MAX {
+            break;
+        }
+        if v < zone {
+            return lo + u64::from(v % span);
+        }
+    }
+    hi
+}
+
+/// Draw the next poll wait from the OS random source.
+pub fn sample_poll_delay_ms(interval_secs: u32) -> u64 {
+    poll_delay_ms(interval_secs, || {
+        let mut b = [0u8; 4];
+        if getrandom::getrandom(&mut b).is_err() {
+            return u32::MAX;
+        }
+        u32::from_le_bytes(b)
+    })
 }
 
 struct Reply {
@@ -2327,6 +2634,120 @@ mod tests {
             }),
             DepositHop::Refused
         );
+    }
+
+    #[test]
+    fn fetch_walk_caps_frames_and_skips_a_down_onion() {
+        let onions = ["a", "a", "b"];
+        let mut calls = Vec::new();
+        let stats = walk_fetches(&onions, 8, |idx| {
+            calls.push(idx);
+            match idx {
+                0 => FetchStep::Unreachable,
+                2 => {
+                    if calls.iter().filter(|i| **i == 2).count() >= 3 {
+                        FetchStep::Empty
+                    } else {
+                        FetchStep::Took
+                    }
+                }
+                _ => FetchStep::Stop,
+            }
+        });
+        assert_eq!(calls, vec![0, 2, 2, 2]);
+        assert_eq!(stats.took, 2);
+        assert!(stats.unreachable);
+        assert!(!stats.refused);
+        assert_eq!(stats.manual_note(), "relay fetched 2 frame(s)");
+
+        let mut n = 0usize;
+        let capped = walk_fetches(&["a", "b"], 3, |_| {
+            n += 1;
+            FetchStep::Took
+        });
+        assert_eq!(capped.took, 3);
+        assert_eq!(n, 3);
+        assert!(capped.poll_note().unwrap().contains("fetched 3"));
+    }
+
+    #[test]
+    fn fetch_walk_stops_one_inbox_on_refuse_or_failed_ack() {
+        let mut ack_sent = false;
+        let mut took_second = false;
+        let stats = walk_fetches(&["a", "b", "c"], 8, |idx| match idx {
+            0 => FetchStep::Refused,
+            1 if !ack_sent => {
+                ack_sent = true;
+                FetchStep::AckFailed
+            }
+            2 if !took_second => {
+                took_second = true;
+                FetchStep::Took
+            }
+            _ => FetchStep::Empty,
+        });
+        assert!(stats.refused);
+        assert!(stats.incomplete);
+        assert_eq!(stats.took, 1);
+        assert_eq!(stats.manual_note(), "relay fetch incomplete");
+        assert_eq!(stats.poll_note().as_deref(), Some("relay poll incomplete"));
+
+        let quiet = walk_fetches(&["a", "b"], 8, |_| FetchStep::Empty);
+        assert_eq!(quiet.manual_note(), "relay inbox empty");
+        assert!(quiet.poll_note().is_none());
+
+        let stopped = walk_fetches(&["a", "b"], 8, |_| FetchStep::Stop);
+        assert_eq!(stopped.took, 0);
+        assert!(stopped.poll_note().is_none());
+    }
+
+    #[test]
+    fn poll_schedule_stays_off_until_armed_and_rejects_a_bad_interval() {
+        assert!(parse_poll_token("on").is_ok());
+        assert_eq!(parse_poll_token("on").unwrap(), RELAY_POLL_DEFAULT_SECS);
+        assert_eq!(parse_poll_token("off").unwrap(), 0);
+        assert_eq!(parse_poll_token("2m").unwrap(), 120);
+        assert_eq!(parse_poll_token("90s").unwrap(), 90);
+        assert!(parse_poll_token("30s").is_err());
+        assert!(parse_poll_token("31m").is_err());
+        assert!(parse_poll_token("1h").is_err());
+        assert!(parse_poll_token("soon").is_err());
+        assert_eq!(format_poll(0), "off");
+        assert_eq!(format_poll(120), "1m-2m");
+        assert_eq!(format_poll(90), "45s-90s");
+        assert_eq!(format_poll(15), "off");
+
+        let mut poll = RelayPoll::from_saved(15);
+        assert!(!poll.is_enabled());
+        assert!(!poll.due(10_000));
+        poll.set_interval(120).unwrap();
+        assert!(!poll.due(0));
+        poll.arm(1_000, 5_000);
+        assert!(!poll.due(5_999));
+        assert!(poll.due(6_000));
+        poll.clear_due();
+        assert!(!poll.due(u64::MAX));
+        poll.set_off();
+        poll.arm(0, 0);
+        assert!(!poll.due(0));
+        assert!(poll.set_interval(30).is_err());
+        assert_eq!(RelayPoll::from_saved(1801).interval_secs(), 0);
+        assert_eq!(RelayPoll::from_saved(1800).interval_secs(), 1800);
+    }
+
+    #[test]
+    fn poll_delay_stays_inside_the_half_to_full_window() {
+        assert_eq!(poll_delay_ms(0, || 0), 0);
+        assert_eq!(poll_delay_ms(15, || 0), 0);
+        assert_eq!(poll_delay_ms(120, || 0), 60_000);
+        assert_eq!(poll_delay_ms(120, || u32::MAX), 120_000);
+        let hi = poll_delay_ms(120, || u32::MAX - 1);
+        assert_eq!(hi, 120_000);
+        let mid = poll_delay_ms(120, || 30_000);
+        assert!((60_000..=120_000).contains(&mid), "{mid}");
+        let drawn = sample_poll_delay_ms(120);
+        assert!((60_000..=120_000).contains(&drawn), "{drawn}");
+        assert_eq!(sample_poll_delay_ms(0), 0);
     }
 
     fn rand_bytes() -> [u8; 4] {
