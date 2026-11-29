@@ -11,6 +11,9 @@
 use std::fs;
 use std::io::{self, stdout};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -20,7 +23,7 @@ use crossterm::terminal::{
 };
 use hashchat_rust::backup::{export_backup, install_fresh_profile, open_backup, read_backup_file};
 use hashchat_rust::invite;
-use hashchat_rust::relay::{self, DepositHop, Fetched, InboxBook, TargetBook};
+use hashchat_rust::relay::{self, DepositHop, FetchStep, Fetched, InboxBook, TargetBook};
 use hashchat_rust::{
     attempt_failed, attempt_succeeded, begin_attempt, binary_status,
     bootstrap_ratchet_from_signed_link, build_wire_aad_v3, check_new_passphrase,
@@ -291,6 +294,16 @@ struct App {
     held_sends: Vec<HeldSend>,
     /// Ciphertext already deposited to a relay during this unlock. Not saved.
     relay_deposited: Vec<[u8; 32]>,
+    /// Opt-in background fetch. The interval is saved; the next-due time is not.
+    relay_poll: relay::RelayPoll,
+    /// Monotonic origin for the poll clock. Not wall time.
+    relay_poll_epoch: Instant,
+    /// Last background-poll line written to the transcript, so a down relay
+    /// is reported once until the result changes.
+    relay_poll_said: Option<String>,
+    relay_poll_cancel: Option<Arc<AtomicBool>>,
+    relay_poll_rx: Option<mpsc::Receiver<PollMsg>>,
+    relay_poll_handle: Option<JoinHandle<()>>,
     /// Last bridge check for `:bridges require on`: when, and why sends were
     /// held (`Ok` = bridges active). Re-asked after a short cache window.
     bridge_check: Option<(Instant, Result<(), String>)>,
@@ -377,6 +390,24 @@ fn split_forget_target(args: &str) -> Option<(&str, Option<&str>)> {
         }
     }
     Some((args, None))
+}
+
+/// One ciphertext frame from the poll thread. Dropping it zeroizes the frame
+/// and unblocks the thread, which then stops without acking.
+struct PollFrame {
+    frame: Vec<u8>,
+    release: mpsc::SyncSender<bool>,
+}
+
+impl Drop for PollFrame {
+    fn drop(&mut self) {
+        self.frame.zeroize();
+    }
+}
+
+enum PollMsg {
+    Frame(PollFrame),
+    Done(relay::FetchWalk),
 }
 
 fn wipe_strings(items: &mut Vec<String>) {
@@ -499,6 +530,12 @@ impl App {
             sealed_send: true,
             held_sends: Vec::new(),
             relay_deposited: Vec::new(),
+            relay_poll: relay::RelayPoll::off(),
+            relay_poll_epoch: Instant::now(),
+            relay_poll_said: None,
+            relay_poll_cancel: None,
+            relay_poll_rx: None,
+            relay_poll_handle: None,
             bridge_check: None,
             clock_behind_secs: None,
             binary_changed: false,
@@ -562,6 +599,7 @@ impl App {
         session.disappear_ttl_secs = self.disappear_ttl_secs;
         session.lock_timeout_secs = self.lock_timeout_secs;
         session.send_jitter_secs = self.send_jitter_secs;
+        session.relay_poll_secs = self.relay_poll.interval_secs();
         save_session_with_key(Path::new(DATA_DIR), key, session)
     }
 
@@ -1228,6 +1266,7 @@ impl App {
         self.disappear_ttl_secs = state.disappear_ttl_secs;
         self.lock_timeout_secs = state.lock_timeout_secs;
         self.send_jitter_secs = state.send_jitter_secs;
+        self.adopt_relay_poll(state.relay_poll_secs);
         self.sealed_send = true;
         self.clock_behind_secs = clock_rollback_secs(state.clock_mark_unix, unix_now());
         let running = running_binary_digest();
@@ -1388,6 +1427,10 @@ impl App {
     /// Idle / manual lock: zeroize secrets in RAM, stop HS accept, return to unlock.
     /// Disk `state.enc` is left intact (prefer durable save first). Re-unlock via load_session.
     fn lock_ui(&mut self) {
+        // Join the poll before the save so it cannot decrypt into a session
+        // this function is about to wipe. A poll blocked in Tor can take the
+        // connect timeout to notice.
+        self.stop_relay_poll(true);
         // Best-effort save while the store key is still available (prefs / pending).
         if self.session.is_some() && self.store_key.is_some() {
             let _ = self.persist_session();
@@ -1436,6 +1479,11 @@ impl App {
     /// chat lines, SAS / contact-link display strings, and the draft input.
     /// Does **not** touch disk — not a substitute for `:wipe`.
     fn emergency_scrub_fields(&mut self) {
+        // Do not join: a poll inside Tor can block for the connect timeout,
+        // and this path has to return. The thread is cancelled and detached.
+        // It still holds inbox-token copies until that call returns, or until
+        // the process exits. See docs/RELAY.md.
+        self.stop_relay_poll(false);
         self.held_sends.clear();
         for id in &mut self.relay_deposited {
             id.zeroize();
@@ -1875,6 +1923,9 @@ impl App {
         self.disappear_ttl_secs = 0;
         self.lock_timeout_secs = DEFAULT_LOCK_TIMEOUT_SECS;
         self.send_jitter_secs = 0;
+        self.stop_relay_poll(true);
+        self.relay_poll.set_off();
+        self.relay_poll_said = None;
         self.sealed_send = true;
         self.clock_behind_secs = None;
         self.binary_changed = false;
@@ -1994,6 +2045,7 @@ impl App {
                     self.disappear_ttl_secs = state.disappear_ttl_secs;
                     self.lock_timeout_secs = state.lock_timeout_secs;
                     self.send_jitter_secs = state.send_jitter_secs;
+                    self.adopt_relay_poll(state.relay_poll_secs);
                     self.clock_behind_secs = clock_rollback_secs(state.clock_mark_unix, unix_now());
                     let running = running_binary_digest();
                     self.binary_changed =
@@ -2706,6 +2758,263 @@ impl App {
         hop
     }
 
+    fn relay_mono_ms(&self) -> u64 {
+        u64::try_from(self.relay_poll_epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Load a saved interval and arm the first wait. Unlock does not fetch
+    /// until that wait has passed. Extreme forces the poll off.
+    fn adopt_relay_poll(&mut self, secs: u32) {
+        self.stop_relay_poll(true);
+        self.relay_poll_said = None;
+        if self.net.is_extreme() {
+            self.relay_poll.set_off();
+            return;
+        }
+        self.relay_poll = relay::RelayPoll::from_saved(secs);
+        self.arm_relay_poll();
+    }
+
+    fn arm_relay_poll(&mut self) {
+        let delay = relay::sample_poll_delay_ms(self.relay_poll.interval_secs());
+        let now = self.relay_mono_ms();
+        self.relay_poll.arm(now, delay);
+    }
+
+    /// `wait` joins the thread. Lock and wipe wait, so inbox tokens are not
+    /// left in a live thread. Panic and signal scrub do not wait.
+    fn stop_relay_poll(&mut self, wait: bool) {
+        if let Some(flag) = &self.relay_poll_cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
+        // Dropping the receiver unblocks a thread parked on send or on the
+        // frame's release channel.
+        self.relay_poll_rx.take();
+        self.relay_poll_cancel.take();
+        if let Some(handle) = self.relay_poll_handle.take() {
+            if wait {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn poll_quiet_ready(&mut self) -> bool {
+        if self.screen != Screen::Main || self.session.is_none() || self.store_key.is_none() {
+            return false;
+        }
+        if self.net.is_extreme() || self.net.require_messenger_transport().is_err() {
+            return false;
+        }
+        if self.tor_status != TorStatus::Available {
+            return false;
+        }
+        self.bridges_hold_reason().is_none()
+    }
+
+    fn note_poll_once(&mut self, note: &str) {
+        if self.relay_poll_said.as_deref() == Some(note) {
+            return;
+        }
+        self.relay_poll_said = Some(note.to_string());
+        self.relay_note(note);
+    }
+
+    /// One queued poll message, or nothing. A dropped sender is a finished
+    /// or cancelled thread: join it and schedule the next wait.
+    fn poll_try_recv(&mut self) -> Option<PollMsg> {
+        let recv = self.relay_poll_rx.as_ref().map(|rx| rx.try_recv());
+        match recv {
+            Some(Ok(msg)) => Some(msg),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.stop_relay_poll(true);
+                self.arm_relay_poll();
+                None
+            }
+            None | Some(Err(mpsc::TryRecvError::Empty)) => None,
+        }
+    }
+
+    /// Take frames the poll thread has already fetched. Decrypt stays on this
+    /// thread; the thread acks only after that attempt.
+    fn drain_relay_poll(&mut self) {
+        while let Some(msg) = self.poll_try_recv() {
+            match msg {
+                PollMsg::Frame(mut got) => {
+                    if !self.poll_still_open() {
+                        let _ = got.release.send(false);
+                        return;
+                    }
+                    self.accept_incoming_frame(&got.frame);
+                    got.frame.zeroize();
+                    let _ = got.release.send(true);
+                }
+                PollMsg::Done(stats) => {
+                    self.stop_relay_poll(true);
+                    if let Some(note) = stats.poll_note() {
+                        self.note_poll_once(&note);
+                    } else {
+                        self.relay_poll_said = None;
+                    }
+                    self.arm_relay_poll();
+                }
+            }
+        }
+    }
+
+    /// The poll may decrypt only while the session it started with is still
+    /// the unlocked one. A lock or Extreme switch stops it.
+    fn poll_still_open(&self) -> bool {
+        self.screen == Screen::Main
+            && self.session.is_some()
+            && self.store_key.is_some()
+            && !self.net.is_extreme()
+            && self.tor_status == TorStatus::Available
+    }
+
+    fn maybe_start_relay_poll(&mut self) {
+        if self.relay_poll_handle.is_some() || !self.relay_poll.is_enabled() {
+            return;
+        }
+        if !self.relay_poll.due(self.relay_mono_ms()) {
+            return;
+        }
+        // One shot per due time, even when the gate is closed, so a down Tor
+        // does not turn the 100 ms tick into a control-port loop.
+        self.relay_poll.clear_due();
+        if !self.poll_quiet_ready() {
+            self.arm_relay_poll();
+            return;
+        }
+        let book = {
+            let Some(session) = self.session.as_ref() else {
+                self.arm_relay_poll();
+                return;
+            };
+            if session.relay_inbox.is_empty() {
+                self.arm_relay_poll();
+                return;
+            }
+            match InboxBook::from_stored(&session.relay_inbox) {
+                Ok(book) if !book.is_empty() => book,
+                Ok(_) => {
+                    self.arm_relay_poll();
+                    return;
+                }
+                Err(_) => {
+                    self.note_poll_once("relay inbox refused");
+                    self.arm_relay_poll();
+                    return;
+                }
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(0);
+        let cancel_w = Arc::clone(&cancel);
+        let socks_port = self.socks_port;
+        let isolate = self.net.socks_isolation_enabled();
+        let tx_done = tx.clone();
+        let handle = std::thread::spawn(move || {
+            let onions: Vec<String> = book.iter().map(|inbox| inbox.onion().to_string()).collect();
+            let stats = relay::walk_fetches(&onions, relay::RELAY_FETCH_CAP, |idx| {
+                if cancel_w.load(Ordering::SeqCst) {
+                    return FetchStep::Stop;
+                }
+                let Some(inbox) = book.get(idx) else {
+                    return FetchStep::Stop;
+                };
+                let isol = if isolate {
+                    socks_isolation_for_onion(inbox.onion()).ok()
+                } else {
+                    None
+                };
+                match inbox.fetch(SOCKS_HOST, socks_port, isol.as_ref()) {
+                    Ok(Fetched::Empty) => FetchStep::Empty,
+                    Ok(Fetched::Frame { frame, ack }) => {
+                        let (release_tx, release_rx) = mpsc::sync_channel(0);
+                        if tx
+                            .send(PollMsg::Frame(PollFrame {
+                                frame,
+                                release: release_tx,
+                            }))
+                            .is_err()
+                        {
+                            return FetchStep::Stop;
+                        }
+                        match release_rx.recv_timeout(Duration::from_secs(30)) {
+                            Ok(true) => {
+                                if inbox
+                                    .ack(SOCKS_HOST, socks_port, &ack, isol.as_ref())
+                                    .is_err()
+                                {
+                                    FetchStep::AckFailed
+                                } else {
+                                    FetchStep::Took
+                                }
+                            }
+                            _ => FetchStep::Stop,
+                        }
+                    }
+                    Err("relay unreachable") => FetchStep::Unreachable,
+                    Err(_) => FetchStep::Refused,
+                }
+            });
+            let mut onions = onions;
+            wipe_strings(&mut onions);
+            let _ = tx_done.send(PollMsg::Done(stats));
+        });
+        self.relay_poll_cancel = Some(cancel);
+        self.relay_poll_rx = Some(rx);
+        self.relay_poll_handle = Some(handle);
+    }
+
+    fn handle_relay_poll(&mut self, arg: &str) {
+        if self.session.is_none() {
+            self.relay_note("Unlock first.");
+            return;
+        }
+        if arg.is_empty() || arg == "status" {
+            if self.net.is_extreme() {
+                self.relay_note("relay poll off (extreme)");
+            } else {
+                self.relay_note(&format!(
+                    "relay poll {}",
+                    relay::format_poll(self.relay_poll.interval_secs())
+                ));
+            }
+            return;
+        }
+        if self.net.is_extreme() {
+            self.relay_note("extreme posture refuses the relay");
+            return;
+        }
+        let secs = match relay::parse_poll_token(arg) {
+            Ok(secs) => secs,
+            Err(e) => {
+                self.relay_note(e);
+                return;
+            }
+        };
+        if secs == 0 {
+            self.relay_poll.set_off();
+            self.stop_relay_poll(true);
+            self.relay_poll_said = None;
+        } else if let Err(e) = self.relay_poll.set_interval(secs) {
+            self.relay_note(e);
+            return;
+        } else {
+            self.arm_relay_poll();
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.relay_poll_secs = self.relay_poll.interval_secs();
+        }
+        let saved = self.persist_session().is_ok();
+        self.relay_note(&format!(
+            "relay poll {} ({})",
+            relay::format_poll(self.relay_poll.interval_secs()),
+            if saved { "saved" } else { "not saved" }
+        ));
+    }
+
     fn handle_relay(&mut self, args: &str) {
         if self.session.is_none() {
             self.relay_note("Unlock first.");
@@ -2714,6 +3023,11 @@ impl App {
         let args = args.trim();
         if args.is_empty() || args == "status" {
             self.relay_status();
+            return;
+        }
+        if args == "poll" || args.starts_with("poll ") {
+            let arg = args["poll".len()..].trim();
+            self.handle_relay_poll(arg);
             return;
         }
         if self.net.is_extreme() {
@@ -2875,7 +3189,7 @@ impl App {
 
     fn relay_usage(&mut self) {
         self.relay_note(
-            "usage: :relay status|inbox ONION HEX|for CONTACT ONION HEX|forget CONTACT [ONION]|fetch|send|clear [ONION]",
+            "usage: :relay status|inbox ONION HEX|for CONTACT ONION HEX|forget CONTACT [ONION]|fetch|poll [on|off|2m]|send|clear [ONION]",
         );
     }
 
@@ -2892,6 +3206,7 @@ impl App {
             self.relay_note("relay off (extreme)");
             return;
         }
+        let poll = relay::format_poll(self.relay_poll.interval_secs());
         let line = self.session.as_ref().map(|s| {
             let inboxes = if s.relay_inbox.is_empty() {
                 Ok(0)
@@ -2905,7 +3220,7 @@ impl App {
             };
             match (inboxes, targets) {
                 (Ok(inboxes), Ok(targets)) => {
-                    format!("relay inboxes={inboxes} targets={targets}")
+                    format!("relay inboxes={inboxes} targets={targets} poll={poll}")
                 }
                 _ => "relay records refused".to_string(),
             }
@@ -2914,84 +3229,73 @@ impl App {
     }
 
     fn relay_fetch(&mut self) {
+        // A poll in flight peeks the same head. Finish it before a second get,
+        // then arm again: stopping the thread also drops the completion that
+        // would have scheduled the next wait.
+        let restart = self.relay_poll_handle.is_some();
+        self.stop_relay_poll(true);
         if !self.relay_ready() {
+            if restart {
+                self.arm_relay_poll();
+            }
             return;
         }
-        let book = {
-            let Some(session) = self.session.as_ref() else {
-                return;
-            };
-            if session.relay_inbox.is_empty() {
+        enum InboxLoad {
+            Empty,
+            Bad,
+            Ready(InboxBook),
+        }
+        let loaded = match self.session.as_ref() {
+            Some(session) if !session.relay_inbox.is_empty() => {
+                match InboxBook::from_stored(&session.relay_inbox) {
+                    Ok(book) if !book.is_empty() => InboxLoad::Ready(book),
+                    Ok(_) => InboxLoad::Empty,
+                    Err(_) => InboxLoad::Bad,
+                }
+            }
+            _ => InboxLoad::Empty,
+        };
+        let book = match loaded {
+            InboxLoad::Ready(book) => book,
+            InboxLoad::Empty => {
+                self.arm_relay_poll();
                 self.relay_note("no relay inbox");
                 return;
             }
-            match InboxBook::from_stored(&session.relay_inbox) {
-                Ok(book) if !book.is_empty() => book,
-                Ok(_) => {
-                    self.relay_note("no relay inbox");
-                    return;
-                }
-                Err(_) => {
-                    self.relay_note("relay inbox refused");
-                    return;
-                }
+            InboxLoad::Bad => {
+                self.arm_relay_poll();
+                self.relay_note("relay inbox refused");
+                return;
             }
         };
-        let mut got = 0usize;
-        let mut unreachable = false;
-        let mut refused = false;
-        let mut incomplete = false;
-        let mut down: Vec<String> = Vec::new();
-        for inbox in book.iter() {
-            if got >= 8 {
-                break;
-            }
-            if down.iter().any(|onion| onion == inbox.onion()) {
-                unreachable = true;
-                continue;
-            }
+        let onions: Vec<String> = book.iter().map(|inbox| inbox.onion().to_string()).collect();
+        let stats = relay::walk_fetches(&onions, relay::RELAY_FETCH_CAP, |idx| {
+            let Some(inbox) = book.get(idx) else {
+                return FetchStep::Stop;
+            };
             let isol = self.relay_isolation(inbox.onion());
-            loop {
-                if got >= 8 {
-                    break;
-                }
-                match inbox.fetch(SOCKS_HOST, self.socks_port, isol.as_ref()) {
-                    Ok(Fetched::Empty) => break,
-                    Ok(Fetched::Frame { frame, ack }) => {
-                        self.accept_incoming_frame(&frame);
-                        if inbox
-                            .ack(SOCKS_HOST, self.socks_port, &ack, isol.as_ref())
-                            .is_err()
-                        {
-                            incomplete = true;
-                            break;
-                        }
-                        got += 1;
-                    }
-                    Err("relay unreachable") => {
-                        unreachable = true;
-                        down.push(inbox.onion().to_string());
-                        break;
-                    }
-                    Err(_) => {
-                        refused = true;
-                        break;
+            match inbox.fetch(SOCKS_HOST, self.socks_port, isol.as_ref()) {
+                Ok(Fetched::Empty) => FetchStep::Empty,
+                Ok(Fetched::Frame { mut frame, ack }) => {
+                    self.accept_incoming_frame(&frame);
+                    frame.zeroize();
+                    if inbox
+                        .ack(SOCKS_HOST, self.socks_port, &ack, isol.as_ref())
+                        .is_err()
+                    {
+                        FetchStep::AckFailed
+                    } else {
+                        FetchStep::Took
                     }
                 }
+                Err("relay unreachable") => FetchStep::Unreachable,
+                Err(_) => FetchStep::Refused,
             }
-        }
-        wipe_strings(&mut down);
-        if incomplete {
-            self.relay_note("relay fetch incomplete");
-        } else if got > 0 {
-            self.relay_note(&format!("relay fetched {got} frame(s)"));
-        } else if refused {
-            self.relay_note("relay refused");
-        } else if unreachable {
-            self.relay_note("relay unreachable");
-        } else {
-            self.relay_note("relay inbox empty");
-        }
+        });
+        let mut onions = onions;
+        wipe_strings(&mut onions);
+        self.relay_note(&stats.manual_note());
+        self.arm_relay_poll();
     }
 
     fn relay_send_pending(&mut self) {
@@ -3768,6 +4072,9 @@ impl App {
             "extreme" | "paranoid" => {
                 let switching_to = !self.net.is_extreme();
                 self.net.set_posture(PostureProfile::Extreme);
+                self.stop_relay_poll(true);
+                self.relay_poll.set_off();
+                self.relay_poll_said = None;
                 if switching_to {
                     // Shrink RAM residue when entering Extreme; contacts stay for this session.
                     self.clear_transcript_secure();
@@ -4254,11 +4561,12 @@ impl App {
             self.net.posture.as_str()
         ));
         self.push_msg(format!(
-            "disappear={} · lock-timeout={} · jitter={} · sealed={}",
+            "disappear={} · lock-timeout={} · jitter={} · sealed={} · relay-poll={}",
             format_ttl(self.disappear_ttl_secs),
             format_lock_timeout(self.lock_timeout_secs),
             format_jitter(self.send_jitter_secs),
-            if self.sealed_send { "on" } else { "off" }
+            if self.sealed_send { "on" } else { "off" },
+            relay::format_poll(self.relay_poll.interval_secs())
         ));
 
         let (contacts, blocked, muted, unverified) = match self.session.as_ref() {
@@ -4373,6 +4681,9 @@ impl App {
                         .into();
             }
             ":wipe-confirm" => {
+                self.stop_relay_poll(true);
+                self.relay_poll.set_off();
+                self.relay_poll_said = None;
                 self.held_sends.clear();
                 self.hs = None;
                 self.hs_drops_seen = 0;
@@ -4394,6 +4705,7 @@ impl App {
                 self.disappear_ttl_secs = 0;
                 self.lock_timeout_secs = DEFAULT_LOCK_TIMEOUT_SECS;
                 self.send_jitter_secs = 0;
+                self.relay_poll.set_off();
                 self.sealed_send = true;
                 self.net = NetConfig::from_env();
                 self.contacts_state = ListState::default();
@@ -4502,6 +4814,10 @@ impl App {
                     "sealed={} (empty-hint outbound; :sealed off for named hint)",
                     if self.sealed_send { "on" } else { "off" }
                 ));
+                self.push_msg(format!(
+                    "relay-poll={} (background fetch; off until :relay poll on)",
+                    relay::format_poll(self.relay_poll.interval_secs())
+                ));
                 if let Some(s) = self.session.as_ref() {
                     let unverified = s
                         .contacts
@@ -4545,7 +4861,7 @@ impl App {
                     "  :retry                  flush pending queue (Tor / net_mode gate)",
                 );
                 self.push_msg(
-                    "  :relay                  self-hosted relays; failover in the order added",
+                    "  :relay                  self-hosted relays; :relay poll on fetches in the background",
                 );
                 self.push_msg(
                     "  :disappear [off|30s|…]  local TTL erase + ratchet skipped-key wipe",
@@ -5850,8 +6166,11 @@ fn run(dumps: DumpHardening) -> io::Result<()> {
         app.flush_held_sends();
         app.recheck_bridges_while_listening();
         app.expire_messages();
+        app.drain_relay_poll();
         if app.idle_should_lock() {
             app.lock_ui();
+        } else {
+            app.maybe_start_relay_poll();
         }
         terminal.draw(|f| ui(f, &mut app))?;
 
@@ -6380,6 +6699,62 @@ mod tests {
         app.handle_command(&format!(":relay for Ada {relay_b} {hex}"));
         assert!(app.status_msg.contains("refused"), "{}", app.status_msg);
         assert_eq!(app.session.as_ref().unwrap().relay_targets, corrupt);
+    }
+
+    #[test]
+    fn relay_poll_stays_off_until_asked_and_extreme_clears_it() {
+        let mut app = locked_app();
+        app.handle_command(":relay poll");
+        assert!(app.status_msg.contains("Unlock"), "{}", app.status_msg);
+
+        let id = LongTermIdentity::from_seed([0x31; 32]);
+        let mut app = unlocked_app_with(&id, "unused.onion");
+        app.screen = Screen::Main;
+        app.handle_command(":relay poll");
+        assert_eq!(app.status_msg, "relay poll off");
+        app.handle_command(":relay poll on");
+        assert!(
+            app.status_msg.contains("1m-2m") && app.status_msg.contains("not saved"),
+            "{}",
+            app.status_msg
+        );
+        assert_eq!(app.session.as_ref().unwrap().relay_poll_secs, 120);
+        assert!(!app.relay_poll.due(app.relay_mono_ms()));
+        assert!(app.relay_poll_handle.is_none());
+
+        app.handle_command(":relay poll 30s");
+        assert!(
+            app.status_msg.contains("out of range"),
+            "{}",
+            app.status_msg
+        );
+        assert_eq!(app.relay_poll.interval_secs(), 120);
+
+        app.tor_status = TorStatus::Unavailable;
+        app.relay_poll.arm(0, 0);
+        app.maybe_start_relay_poll();
+        assert!(app.relay_poll_handle.is_none());
+        assert!(!app.relay_poll.due(app.relay_mono_ms()));
+
+        app.handle_command(":relay poll 5m");
+        assert_eq!(app.relay_poll.interval_secs(), 300);
+        app.handle_command(":relay poll off");
+        assert!(
+            app.status_msg.starts_with("relay poll off"),
+            "{}",
+            app.status_msg
+        );
+        assert_eq!(app.session.as_ref().unwrap().relay_poll_secs, 0);
+        assert!(!app.relay_poll.is_enabled());
+
+        app.handle_command(":relay poll 5m");
+        app.handle_command(":mode extreme");
+        assert_eq!(app.relay_poll.interval_secs(), 0);
+        assert!(app.relay_poll_handle.is_none());
+        app.handle_command(":relay poll on");
+        assert!(app.status_msg.contains("extreme"), "{}", app.status_msg);
+        app.handle_command(":relay poll");
+        assert_eq!(app.status_msg, "relay poll off (extreme)");
     }
 
     #[test]
