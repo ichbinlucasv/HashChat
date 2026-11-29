@@ -77,15 +77,33 @@ In the desktop TUI, after unlock:
 - `:relay send` deposits the local pending queue.
 - `:relay fetch` pulls up to eight frames in total, walking the inboxes in
   order, then stops.
+- `:relay poll` prints the background fetch. `:relay poll on` turns it on
+  at the default interval (a random wait from 1 minute to 2 minutes).
+  `:relay poll off` turns it off. `:relay poll 5m` (or `90s`, or a number of
+  seconds) sets the interval, from 1 minute to 30 minutes. The saved number
+  is the longest wait. Each wait is drawn from half of that up to the whole
+  of it, so the fetches are not on a fixed clock. The first fetch is after
+  one wait, not at the moment you turn it on. `:relay fetch` still runs
+  immediately.
 - `:relay clear` forgets every inbox. `:relay clear ONION` forgets one.
 
 A direct Tor send that fails can also deposit one copy when a card is set.
 The same deposit runs when a jitter-held frame is released and the direct
 send fails, and when `:retry` fails. The frame stays in the local pending
 queue until a later direct send works, so a relay that drops it does not
-lose the only copy. There is no background poll. Fetch when you choose to.
-`:bridges require on` holds deposit and fetch the same way it holds a direct
-send.
+lose the only copy. Background fetch is off until `:relay poll on`. It
+uses the same path as `:relay fetch` (the same eight-frame cap, the same
+ack-after-decrypt rule) and it stays quiet when every inbox is empty. Tor
+down, a closed bridge check, a locked screen, and Extreme skip the poll and
+try again after the next wait. `:bridges require on` holds deposit, manual
+fetch, and the poll the same way it holds a direct send. The poll runs on a
+side thread so the TUI can keep drawing while Tor answers. Decrypt stays on
+the UI thread, and the side thread acks only after that attempt. Lock and
+wipe wait for the side thread. A panic or a signal does not: the thread is
+cancelled and may keep inbox-token copies until the current Tor call returns
+(at most the 20 second connect timeout) or the process exits. Turning the
+poll on does not hide the fetches from the relay operator. It is not cover
+traffic.
 
 ## Failover
 
@@ -188,9 +206,10 @@ frame again.
 ## What this is not
 
 - A copy of each frame on every relay. Failover stops at the first accept.
-- Cover traffic, or a claim that deposit timing is hidden from the operator
-- A background poll (the 30 second bridge re-check is a Tor control query,
-  not a relay fetch)
+- Cover traffic, or a claim that deposit or poll timing is hidden from the
+  operator. The poll only blurs its own period.
+- A poll that runs unless you turn it on. The 30 second bridge re-check is
+  a Tor control query, not a relay fetch.
 - I2P (still refused)
 - An Android client (the shell does not deposit or fetch)
 - A promise that the operator is honest
