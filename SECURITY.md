@@ -125,9 +125,11 @@ the missing tail of the old chain and carries on. The skip limit still applies.
 Message plaintext is padded to 512, 1024, 2048, 4096 or 8448 bytes before
 sealing, so frame length shows only the size class. Contacts added after this
 change use a separate chain for each direction; older ratchet state keeps working
-but should be replaced by re-adding the contact. The Android copy still
-speaks wire v2 and is not compatible with v3 (the Haskell client that also used v2
-was removed on 2026-10-12).
+but should be replaced by re-adding the contact. Android chat send
+(2026-11-29) seals wire v3 and holds the frame; it does not transmit it. The
+older ratchet copy under `android/src/main/rust/src/ratchet.rs` is a separate
+slot store and is not the chat path. The Haskell client that used wire v2 was
+removed on 2026-10-12.
 The queue holds at most 64 frames. When it is full a send is refused before the
 ratchet advances, instead of being dropped after the fact; `:retry` frees space.
 Call sites that advance without commit risk losing forward-secrecy continuity
@@ -138,7 +140,9 @@ authoritative restart path for contacts/ratchets/pending is `state.enc`.
 
 **Disappearing messages (Rust TUI):** `:disappear` / `:ttl` sets a local TTL (persisted in `state.enc` blob v4). Expiry erases UI plaintext and attempts `wipe_skipped_key` on the contact ratchet when `msg_number` is known. **TTL is not on the wire** — peers are not forced to erase. Bodies are not durably logged beyond the in-memory transcript. Extreme defaults to 1h when TTL was off.
 
-**Android voice frames:** `voice_chain` seals each padded chunk under a fresh HKDF message key. The seed stays in the process and is wiped with the profile. It is not a contact key and not a DH ratchet. `encryptWithKey` / `decryptWithKey` (the shell's raw AES helper, not the voice path) prepend a random 12-byte nonce and refuse a key that is not exactly 32 bytes or is all zeros. A reused nonce is not used on that path.
+**Android voice frames:** `voice_chain` seals each padded chunk under a fresh HKDF message key. The seed stays in the process and is wiped with the profile. It is not a contact key and not a DH ratchet. `encryptWithKey` / `decryptWithKey` (a raw AES helper, not the voice path and not the chat path) prepend a random 12-byte nonce and refuse a key that is not exactly 32 bytes, is all zeros, or is one of the old stand-in sequences `0..31` and `7..38`. A reused nonce is not used on that path.
+
+**Android chat send:** the text box calls `chatSend`. Rust (`android_chat`) refuses until a signed, onion-bound contact link has been confirmed (paste the link, then `verify` or paste it again). The plaintext is padded and sealed as a v3 frame with an empty hint, under the directional double ratchet, and held in memory (64 frames). The shell is told the frame is held on the device. Nothing in that line claims delivery or Tor. A low device posture, strict-mode failure, the decoy screen, a missing session, an unconfirmed session, a second contact, and the device's own link all refuse without sealing. Panic wipe drops the session and the identity. The identity is not written to disk, Android does not publish a contact link, and Android does not open a Tor circuit, so a peer cannot fetch these frames.
 
 **Android ratchet envelope:** `REAL-EXP-v2` stores the plaintext length outside the AES-GCM tag. Unwrap accepts that length only when the opened plaintext is exactly that many bytes plus the 16 zero bytes wrap adds. A flipped length returns an error. It does not truncate the ratchet state and it does not panic.
 
