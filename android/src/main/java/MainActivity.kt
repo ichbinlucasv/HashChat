@@ -15,8 +15,9 @@ import android.view.ViewGroup
 import android.graphics.Color
 import java.io.File
 
-// === Real JNI bridge to the paranoid Rust core (Double Ratchet + AES-GCM + wipe + Tor framing) ===
-// This completes the Android send/receive loop matching the desktop TUI exactly.
+// === JNI bridge to the Rust core (ratchet, AES-GCM, wipe, voice framing) ===
+// Chat send is `chatSend`: Rust seals for a confirmed contact or refuses.
+// The shell does not pass a key and does not describe an unsent frame as delivered.
 object HashChatNative {
     init {
         System.loadLibrary("hashchat_android")   // built from android/src/main/rust/
@@ -153,6 +154,16 @@ object HashChatNative {
     external fun profilePosture(): String
     external fun profileNotice(): String
     external fun profileRefusalLabel(code: Int): String
+
+    // Text-box send. Rust owns the decision. chatSend returns 0 (local
+    // notice), 1 (outgoing line) or -1 (nothing to show). The line and the
+    // toast are read afterwards. Neither call takes a key. postureRefuses
+    // is the shell's strict-mode and device-posture answer for "send".
+    external fun chatSend(text: String, postureRefuses: Boolean): Int
+    external fun chatLastLine(): String
+    external fun chatLastNotice(): String
+    external fun chatSecurityLine(): String
+    external fun chatStartupLine(): String
 
     // Combined Kotlin + JNI strict mode (authoritative for refusal decisions).
     // Expands the old stub with real root detection, dangerous props via reflection + files,
@@ -323,32 +334,23 @@ class MainActivity : AppCompatActivity() {
             showSimplexActionsDialog(position)
         }
 
-        // SEND button = real encrypted send path (Double Ratchet + Tor)
+        // SEND asks Rust. A confirmed contact seals a frame and holds it.
+        // Anything else is a local notice. No key is built here.
         sendBtn.setOnClickListener {
             val text = input.text.toString().trim()
             if (text.isNotEmpty()) {
-                // REAL Android JNI send loop (matches desktop TUI):
-                // 1. Create/get ratchet via JNI
-                // 2. Encrypt plaintext with ratchet key via JNI (AES-256-GCM)
-                // 3. Frame with sender hint (see Core.hs frameForWire)
-                // 4. Hand to Tor hidden service (future full SOCKS5 client in Kotlin or Rust)
-                val rid = HashChatNative.ratchetNew()
-                val pt = text.toByteArray(Charsets.UTF_8)
-                // In a full implementation we would derive the per-message key from the ratchet first
-                val fakeKey = ByteArray(32) { it.toByte() } // would come from ratchetSend JNI
-                val ct = HashChatNative.encryptWithKey(fakeKey, pt)
-
-                // For now we still show the message (real ciphertext would be persisted + sent over Tor)
-                addMessage("You: $text [E2EE + JNI + Tor]", true)
+                val refuses = HashChatNative.shouldRefuseInStrictMode("send") ||
+                    !isActionAllowedInPosture("send")
+                val kind = HashChatNative.chatSend(text, refuses)
+                val line = HashChatNative.chatLastLine()
+                if (kind >= 0 && line.isNotEmpty()) {
+                    addMessage(line, kind == 1)
+                }
+                val notice = HashChatNative.chatLastNotice()
+                if (notice.isNotEmpty()) {
+                    Toast.makeText(this, notice, Toast.LENGTH_LONG).show()
+                }
                 input.text.clear()
-
-                // Simulate incoming framed blob over bidirectional Tor + real JNI decrypt
-                messageList.postDelayed({
-                    val fakeIncomingCt = ct // would arrive from network
-                    val decrypted = HashChatNative.decryptWithKey(fakeKey, fakeIncomingCt)
-                    val incomingText = if (decrypted.isNotEmpty()) String(decrypted) else "Peer message (JNI decrypt path active)"
-                    addMessage("Peer: $incomingText [via hidden service + JNI decrypt]", false)
-                }, 900)
             }
         }
 
@@ -359,63 +361,40 @@ class MainActivity : AppCompatActivity() {
             HashChatNative.messageBookUnpark()
         }
 
-        // === FULL BACKGROUND TOR RECEIVER THREAD with real voice chunk pipeline ===
-        // The thread starts the Rust Tor receiver and feeds it data.
-        // Voice chunks go through the Rust queue (bounded, wiped with the profile),
-        // then processVoiceChunk for the per-stream chain.
+        // Voice chunks already in the Rust queue are opened and played.
+        // This thread does not invent peer messages and does not open Tor.
         Thread {
             try {
-                // Start the actual Tor receiver on the Rust side (this is the deep integration point)
-                HashChatNative.startTorReceiver()
-
-                // Dedicated voice chunk processor (real streaming + ratchet + UI)
-                Thread {
-                    while (true) {
-                        val chunk = try {
-                            HashChatNative.takeReceivedVoiceChunk()
-                        } catch (_: Exception) {
-                            ByteArray(0)
-                        }
-                        if (chunk.isEmpty()) {
-                            try {
-                                Thread.sleep(200)
-                            } catch (_: Exception) {}
+                while (true) {
+                    val chunk = try {
+                        HashChatNative.takeReceivedVoiceChunk()
+                    } catch (_: Exception) {
+                        ByteArray(0)
+                    }
+                    if (chunk.isEmpty()) {
+                        try {
+                            Thread.sleep(200)
+                        } catch (_: Exception) {}
+                        continue
+                    }
+                    try {
+                        val decrypted = HashChatNative.processVoiceChunk(chunk)
+                        if (decrypted.isEmpty()) {
                             continue
                         }
-                        try {
-                            val decrypted = HashChatNative.processVoiceChunk(chunk)
-                            if (decrypted.isEmpty()) {
-                                continue
-                            }
-                            runOnUiThread {
-                                addMessage("Peer [VOICE]: opened a recording", false)
-                                playVoiceMessageWithProgress(decrypted)
-                            }
-                        } catch (_: Exception) {}
-                    }
-                }.apply { isDaemon = true }.start()
-
-                while (true) {
-                    Thread.sleep(1800)
-                    runOnUiThread {
-                        // Voice frames are queued only after a recording is sealed.
-                        if ((System.currentTimeMillis() / 1000) % 2 != 0L) {
-                            val fakeKey = ByteArray(32) { (it + 7).toByte() }
-                            val fakeCt = "background-received".toByteArray()
-                            val dec = HashChatNative.decryptWithKey(fakeKey, fakeCt)
-                            val text = if (dec.isNotEmpty()) String(dec) else "Peer (bg Tor)"
-                            addMessage("Peer (bg Tor): $text [JNI]", false)
+                        runOnUiThread {
+                            addMessage("Opened a voice recording", false)
+                            playVoiceMessageWithProgress(decrypted)
                         }
-                    }
+                    } catch (_: Exception) {}
                 }
             } catch (_: Exception) {}
         }.apply { isDaemon = true }.start()
 
         loadPersistedMessages()
-        // Initial demo messages + posture (matches TUI startup)
-        addMessage("=== HashChat (Double Ratchet + Tor v3 only) ===", false)
-        addMessage("Long-press any message for Simplex-style actions (Block / Report / Delete / Disappear / Security)", false)
-        updateTopBar(profileLabel(), barPosture("MAX PARANOID (Tails/Qubes + Tor recommended)"))
+        addMessage(HashChatNative.chatStartupLine(), false)
+        addMessage("Long-press a message for local actions.", false)
+        updateTopBar(profileLabel(), barPosture("MAX PARANOID (Tails/Qubes recommended)"))
     }
 
     private fun addMessage(text: String, isMine: Boolean) {
@@ -493,7 +472,7 @@ class MainActivity : AppCompatActivity() {
                 "Mute notifications",
                 "Delete chat / wipe local history",
                 "Report suspicious",
-                "View security info (ratchet step, E2EE, posture)",
+                "View security info",
                 "Set disappearing timer (key wipe on expiry)",
                 "Export ratchet for new device (cross-device, STRICT gated)",
                 "Import a carry file (cross-device, STRICT gated)",
@@ -508,7 +487,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "Chat deleted + history wiped.", Toast.LENGTH_SHORT).show()
                     }
                     3 -> Toast.makeText(this, "REPORTED as suspicious (local log).", Toast.LENGTH_SHORT).show()
-                    4 -> Toast.makeText(this, "E2EE: Double Ratchet + AES-256-GCM over Tor v3. Posture: MAX.", Toast.LENGTH_LONG).show()
+                    4 -> Toast.makeText(this, HashChatNative.chatSecurityLine(), Toast.LENGTH_LONG).show()
                     5 -> {
                         // Toggle a 1 h timer for new messages; Rust purges on expiry.
                         disappearTtlSecs = if (disappearTtlSecs == 0) 3600 else 0
@@ -800,7 +779,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTopBar(profile: String, posture: String) {
-        topBar.text = "HashChat — Profile: $profile  |  Security: $posture  |  Tor v3"
+        topBar.text = "HashChat — Profile: $profile  |  Security: $posture"
     }
 
     private fun wipeAll() {
@@ -1026,8 +1005,8 @@ class MainActivity : AppCompatActivity() {
                 holder.text.setBackgroundColor(Color.parseColor("#1F1F1F"))
             }
 
-            // Show E2EE / Tor badge on meta line if present in real messages
-            holder.meta?.text = if (txt.contains("[E2EE]") || txt.contains("Tor")) "via Tor v3 · Double Ratchet" else ""
+            // Delivery is not inferred from the words in the line.
+            holder.meta?.text = ""
 
             holder.itemView.setOnLongClickListener {
                 onLongClick(position)
@@ -1237,7 +1216,7 @@ class MainActivity : AppCompatActivity() {
                         persistGroups()
                         Toast.makeText(this, "Member removed + persisted", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> Toast.makeText(this, "E2EE sender-key + Tor + Keystore ratchet", Toast.LENGTH_SHORT).show()
+                    1 -> Toast.makeText(this, "Sender keys stay on this device. This screen does not send them.", Toast.LENGTH_SHORT).show()
                     2 -> onScanGroupQR(findViewById(android.R.id.content))
                     3 -> {
                         // Wave 7 deep: Extreme mode refuses all group member management

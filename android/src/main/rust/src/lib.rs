@@ -27,6 +27,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use hashchat_rust::android_chat::{self, AndroidChat, ChatRole};
 use hashchat_rust::device_export::{self, CarryRefusal, DeviceExportRefusal, DeviceImportRefusal};
 use hashchat_rust::device_posture::{self, DeviceSignals};
 use hashchat_rust::group_store::{GroupBook, GroupBookError};
@@ -150,20 +151,20 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_isStrictMode(
     }
 }
 
-// Wave 10: Minimal long-term identity pub for ContactAddress / profile QR (Simplex-style).
-// Returns 32 fresh random bytes as the "public identity key" to put in hashchat://contact links.
-// Private material is never exported. Full persisted per-profile X25519/ed25519 identity
-// + signed static-DH contact links + SAS (NOT X3DH) are the desktop H1 path; persist long-term keys next.
+/// Static X25519 public of the process chat identity.
+///
+/// The same value is returned until [`wipeAll`] drops the identity. It is not
+/// a contact link, it is not written to disk, and a fresh random buffer is
+/// never substituted. An empty array means this process has no identity.
 #[no_mangle]
 pub extern "C" fn Java_chat_hashchat_HashChatNative_generateLongTermIdentityPub(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jbyteArray {
-    let mut pub_bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut pub_bytes);
-    // Note: In real version this would be a stable key derived from profile unlock + Keystore,
-    // not fresh random every call. This closes the placeholder for v0.2-preview QR usability.
-    vec_to_java_byte_array(&mut env, &pub_bytes)
+    match with_chat(|chat| chat.x25519_public()) {
+        Some(bytes) => vec_to_java_byte_array(&mut env, &bytes),
+        None => vec_to_java_byte_array(&mut env, &[]),
+    }
 }
 
 /// Returns true ONLY when NO dangerous indicators are found.
@@ -361,6 +362,9 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_isActionAllowedForSignals(
 
 #[no_mangle]
 pub extern "C" fn Java_chat_hashchat_HashChatNative_wipeAll(_env: JNIEnv, _class: JClass) {
+    // Drop the contact session and its identity before the other stores.
+    lock(&ANDROID_CHAT).take();
+    clear_chat_ui();
     lock(&ANDROID_RATCHET_STORE).clear();
     lock(&ANDROID_GROUP_SENDER_KEY_STORE).clear();
     lock(&VOICE_CHAIN).take();
@@ -809,6 +813,116 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_profileRefusalLabel(
     string_to_jstring(&mut env, label)
 }
 
+// ============================================================================
+// Text-box send. Rust decides. The shell passes the typed line and renders
+// `chatLastLine` / `chatLastNotice`. It does not pass a key, and a sealed
+// frame stays in this process until a transport exists. The decoy screen
+// cannot bind a contact or seal.
+// ============================================================================
+
+static ANDROID_CHAT: Mutex<Option<AndroidChat>> = Mutex::new(None);
+
+struct ChatUiState {
+    line: String,
+    notice: String,
+}
+
+static CHAT_UI: Mutex<ChatUiState> = Mutex::new(ChatUiState {
+    line: String::new(),
+    notice: String::new(),
+});
+
+fn with_chat<R>(f: impl FnOnce(&mut AndroidChat) -> R) -> R {
+    let mut guard = lock(&ANDROID_CHAT);
+    if guard.is_none() {
+        *guard = Some(AndroidChat::generate().unwrap_or_else(|_| AndroidChat::empty()));
+    }
+    let chat = guard.as_mut().expect("android chat is inserted above");
+    f(chat)
+}
+
+fn store_chat_ui(line: &str, notice: &str) {
+    let mut ui = lock(&CHAT_UI);
+    ui.line.zeroize();
+    ui.notice.zeroize();
+    ui.line = line.to_string();
+    ui.notice = notice.to_string();
+}
+
+fn clear_chat_ui() {
+    let mut ui = lock(&CHAT_UI);
+    ui.line.zeroize();
+    ui.notice.zeroize();
+}
+
+/// `0` system line, `1` outgoing line, `-1` nothing to show.
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatSend(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: jni::sys::jstring,
+    posture_refuses: jboolean,
+) -> jint {
+    if with_profile(|profile| profile.is_decoy()) {
+        store_chat_ui(android_chat::DECOY_LINE, "");
+        return 0;
+    }
+    let mut raw = jstring_to_string(&mut env, text);
+    let turn = with_chat(|chat| chat.submit(&raw, posture_refuses != 0));
+    raw.zeroize();
+    let code = if turn.line.is_empty() {
+        -1
+    } else {
+        match turn.role {
+            ChatRole::System => 0,
+            ChatRole::Mine => 1,
+        }
+    };
+    store_chat_ui(&turn.line, &turn.notice);
+    code
+}
+
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatLastLine(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    let mut line = lock(&CHAT_UI).line.clone();
+    let js = string_to_jstring(&mut env, &line);
+    line.zeroize();
+    js
+}
+
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatLastNotice(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    let mut notice = lock(&CHAT_UI).notice.clone();
+    let js = string_to_jstring(&mut env, &notice);
+    notice.zeroize();
+    js
+}
+
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatSecurityLine(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    let mut line = with_chat(|chat| chat.security_line());
+    let js = string_to_jstring(&mut env, &line);
+    line.zeroize();
+    js
+}
+
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatStartupLine(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    string_to_jstring(&mut env, android_chat::STARTUP_LINE)
+}
+
 #[no_mangle]
 pub extern "C" fn Java_chat_hashchat_HashChatNative_ratchetNew(
     _env: JNIEnv,
@@ -856,10 +970,17 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_encryptWithKey(
 ) -> jbyteArray {
     // AES-256-GCM with a fresh nonce, same layout as the desktop helper:
     // nonce(12) || ciphertext || tag(16). A fixed nonce is not used.
-    // The caller still supplies the key. Voice does not use this entry.
+    // The caller still supplies the key. The stand-in sequences 0..31 and
+    // 7..38 are refused. Voice does not use this entry. Chat send does not
+    // use it either: that path is `chatSend`.
     let Some(mut key_bytes) = read_exact_key(&mut env, key) else {
         return vec_to_java_byte_array(&mut env, &[]);
     };
+    // The old text box used 0,1,…,31. That sequence is not a message key.
+    if android_chat::is_stand_in_key(&key_bytes) {
+        key_bytes.zeroize();
+        return vec_to_java_byte_array(&mut env, &[]);
+    }
     let Some(pt) = copy_capped(&mut env, plaintext, hashchat_rust::MAX_PLAINTEXT_SEND_BYTES) else {
         key_bytes.zeroize();
         return vec_to_java_byte_array(&mut env, &[]);
@@ -882,6 +1003,10 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_decryptWithKey(
     let Some(mut key_bytes) = read_exact_key(&mut env, key) else {
         return vec_to_java_byte_array(&mut env, &[]);
     };
+    if android_chat::is_stand_in_key(&key_bytes) {
+        key_bytes.zeroize();
+        return vec_to_java_byte_array(&mut env, &[]);
+    }
     // nonce(12) + plaintext cap + tag(16). Longer input is not copied.
     let max_ct = hashchat_rust::MAX_PLAINTEXT_SEND_BYTES + 12 + 16;
     let Some(ct) = copy_capped(&mut env, ciphertext, max_ct) else {
@@ -1128,12 +1253,11 @@ fn unwrap_ratchet_blob(blob: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, &'stat
     Ok(out)
 }
 
-// === Real voice receive from the actual Tor receiver ===
-// This is the deep integration point.
-// startTorReceiver launches the receiver side.
-// feedReceivedData is called by the higher-level Tor layer (or simulation)
-// whenever a framed blob arrives over the hidden service.
-// Voice chunks are then pushed into the Kotlin queue for processing.
+// === Inbound byte channel ===
+// startTorReceiver opens an in-process channel. It does not connect to Tor
+// and it does not deliver chat. Chat send is `chatSend`. feedReceivedData
+// only forwards bytes already in hand to that channel, and drops them there.
+// Voice playback uses the separate voice queue, not this channel.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;

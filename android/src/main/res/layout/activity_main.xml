@@ -18,7 +18,7 @@
         android:layout_height="wrap_content"
         android:background="#1A1A1A"
         android:textColor="#FFD700"
-        android:text="HashChat — Profile: Default  |  Security: MAX PARANOID  |  Tor v3"
+        android:text="HashChat — Profile: Default  |  Security: checking"
         android:padding="8dp"
         android:textStyle="bold"/>
 
@@ -42,7 +42,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:hint="Message (encrypted with Double Ratchet)"
+            android:hint="Message or signed contact link"
             android:textColor="#FFFFFF"
             android:backgroundTint="#FFD700"
             android:inputType="textShortMessage"/>
