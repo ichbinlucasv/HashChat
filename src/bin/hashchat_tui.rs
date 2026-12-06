@@ -22,6 +22,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use hashchat_rust::backup::{export_backup, install_fresh_profile, open_backup, read_backup_file};
+use hashchat_rust::contact_queue::{self, OfferDecision, QueueBook};
 use hashchat_rust::invite;
 use hashchat_rust::relay::{self, DepositHop, FetchStep, Fetched, InboxBook, TargetBook};
 use hashchat_rust::{
@@ -167,6 +168,14 @@ impl Drop for HeldSend {
     }
 }
 
+/// One published per-contact queue onion. Dropping it closes the control
+/// connection, and Tor then forgets the service. The key stays in the session.
+struct ContactQueueService {
+    contact_id: String,
+    drops_seen: u64,
+    hs: HiddenService,
+}
+
 /// In-memory transcript line. Chat bodies may carry a local TTL; system notes do not.
 struct ChatLine {
     text: String,
@@ -279,6 +288,8 @@ struct App {
     hs: Option<HiddenService>,
     /// Last observed HS inbound drop counter (backpressure; no contents).
     hs_drops_seen: u64,
+    /// Per-contact queue onions published for this listen. Empty until `:listen`.
+    contact_hs: Vec<ContactQueueService>,
     /// Network prefs: env at cold start / new identity; after unlock, loaded blob wins.
     net: NetConfig,
     /// Local disappearing TTL seconds (0 = off). Synced into session blob v4+.
@@ -478,6 +489,67 @@ fn inbound_contact_order(
     order
 }
 
+fn queue_external_onions(session: &SessionState) -> Vec<String> {
+    let mut external = Vec::with_capacity(1 + session.contacts.len());
+    if !session.identity.onion.is_empty() {
+        external.push(session.identity.onion.clone());
+    }
+    for c in &session.contacts {
+        if !c.onion.is_empty() {
+            external.push(c.onion.clone());
+        }
+    }
+    external
+}
+
+/// Apply a queue offer if `payload` is one. A normal message returns
+/// [`OfferDecision::NotAnOffer`] and the book is left unchanged.
+fn queue_offer_decision(
+    session: &mut SessionState,
+    contact_id: &str,
+    peer_ed25519: &[u8; 32],
+    payload: &[u8],
+) -> OfferDecision {
+    let mut book = match QueueBook::from_bytes(&session.contact_queues) {
+        Ok(book) => book,
+        Err(_) => {
+            // The book cannot be updated. A signed offer must not be shown as
+            // chat (it carries a queue address). Anything else is a message.
+            let our_ed = session.identity.identity().ed25519_public_bytes();
+            let external = queue_external_onions(session);
+            let probe = QueueBook::default().accept_offer(
+                contact_id,
+                payload,
+                &our_ed,
+                peer_ed25519,
+                &external,
+            );
+            return if probe == OfferDecision::NotAnOffer {
+                OfferDecision::NotAnOffer
+            } else {
+                OfferDecision::Refused
+            };
+        }
+    };
+    let our_ed = session.identity.identity().ed25519_public_bytes();
+    let external = queue_external_onions(session);
+    let decision = book.accept_offer(contact_id, payload, &our_ed, peer_ed25519, &external);
+    if decision == OfferDecision::Stored {
+        session.contact_queues.zeroize();
+        session.contact_queues = book.to_bytes();
+    }
+    decision
+}
+
+fn offer_decision_token(decision: OfferDecision) -> &'static str {
+    match decision {
+        OfferDecision::NotAnOffer => "queue-offer-chat",
+        OfferDecision::Stored => "queue-offer",
+        OfferDecision::Unchanged => "queue-offer-unchanged",
+        OfferDecision::Refused => "queue-offer-refused",
+    }
+}
+
 impl TorStatus {
     fn label(self, listening: bool) -> String {
         let base = match self {
@@ -523,6 +595,7 @@ impl App {
             socks_port: 9050,
             hs: None,
             hs_drops_seen: 0,
+            contact_hs: Vec::new(),
             net: NetConfig::from_env(),
             disappear_ttl_secs: 0,
             lock_timeout_secs: DEFAULT_LOCK_TIMEOUT_SECS,
@@ -1353,6 +1426,7 @@ impl App {
             self.push_msg(self.status_msg.clone());
             return;
         }
+        self.contact_hs.retain(|s| s.contact_id != id);
         self.clear_contact_chat_lines(&id);
         if let Some(idx) = removed_idx {
             self.fix_selection_after_contact_removal(idx);
@@ -1448,8 +1522,7 @@ impl App {
         self.save_mark = SaveMarkStatus::Unrecorded;
         self.store_key = None;
         // Drop HS: stops accept thread + closes ControlPort (onion key stays in state.enc).
-        self.hs = None;
-        self.hs_drops_seen = 0;
+        self.drop_hidden_services();
         if let Some(mut s) = self.session.take() {
             s.wipe_memory_secure();
         }
@@ -1489,8 +1562,7 @@ impl App {
             id.zeroize();
         }
         self.relay_deposited.clear();
-        self.hs = None;
-        self.hs_drops_seen = 0;
+        self.drop_hidden_services();
         if let Some(mut s) = self.session.take() {
             s.wipe_memory_secure();
         }
@@ -1609,8 +1681,8 @@ impl App {
     fn withdraw_onion_for_bridges(&mut self, why: &str) {
         // Dropping the service closes its ControlPort connection, which makes
         // Tor forget the ephemeral onion; the key stays in state.enc.
-        self.hs = None;
-        self.hs_drops_seen = 0;
+        // Contact queues go with it: they were published on the same listen.
+        self.drop_hidden_services();
         self.status_msg = format!("Onion service withdrawn: bridges required, {why}");
         self.push_msg(self.status_msg.clone());
         self.push_msg("Run :listen again once :bridges reports bridges active.");
@@ -2284,6 +2356,12 @@ impl App {
         }
     }
 
+    fn drop_hidden_services(&mut self) {
+        self.hs = None;
+        self.hs_drops_seen = 0;
+        self.contact_hs.clear();
+    }
+
     fn listen(&mut self) {
         if let Err(e) = self.net.require_messenger_transport() {
             self.status_msg = format!(":listen refused: {e}");
@@ -2291,6 +2369,7 @@ impl App {
             return;
         }
         if self.hs.is_some() {
+            let queues = self.sync_contact_queues();
             let onion = self
                 .session
                 .as_ref()
@@ -2298,9 +2377,13 @@ impl App {
                 .unwrap_or("?");
             if self.net.is_extreme() {
                 let tail = Self::onion_tail(onion);
-                self.status_msg = format!("Already listening (Extreme · …{tail})");
+                self.status_msg = format!("Already listening (Extreme · …{tail}). {queues}");
             } else {
-                self.status_msg = format!("Already listening as {onion}");
+                self.status_msg = format!("Already listening as {onion}. {queues}");
+            }
+            self.push_msg(self.status_msg.clone());
+            if self.tor_status == TorStatus::Available && self.bridges_hold_reason().is_none() {
+                self.retry_pending(false);
             }
             return;
         }
@@ -2359,6 +2442,10 @@ impl App {
                         self.hs = Some(hs);
                         self.hs_drops_seen = 0;
                         self.refresh_identity_display();
+                        let queues = self.sync_contact_queues();
+                        if !queues.is_empty() {
+                            self.push_msg(queues);
+                        }
                         self.retry_pending(false);
                     }
                     Err(_) => {
@@ -2393,6 +2480,11 @@ impl App {
         }
         if let Some(c) = session.contacts.iter().find(|c| c.onion == onion) {
             return Some(socks_isolation_for_contact(&c.id, &session.identity.seed));
+        }
+        if let Ok(book) = QueueBook::from_bytes(&session.contact_queues) {
+            if let Some(id) = book.contact_for_peer(onion) {
+                return Some(socks_isolation_for_contact(id, &session.identity.seed));
+            }
         }
         socks_isolation_for_onion(onion).ok()
     }
@@ -2598,13 +2690,44 @@ impl App {
         for frame in frames {
             self.accept_incoming_frame(&frame);
         }
+        self.drain_contact_queues();
+    }
+
+    /// Frames that arrived on a per-contact queue onion. They are opened only
+    /// with that contact's ratchet. A frame that does not open is dropped;
+    /// it is not tried as an invite hello and not tried against anyone else.
+    fn drain_contact_queues(&mut self) {
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut dropped = 0u64;
+        for svc in &mut self.contact_hs {
+            while let Some(frame) = svc.hs.try_recv() {
+                batch.push((svc.contact_id.clone(), frame));
+            }
+            let n = svc.hs.dropped_frame_count();
+            if n > svc.drops_seen {
+                dropped = dropped.saturating_add(n - svc.drops_seen);
+                svc.drops_seen = n;
+            }
+        }
+        if dropped > 0 {
+            self.status_msg = format!("contact queue backpressure: dropped {dropped} frame(s)");
+            self.push_msg(self.status_msg.clone());
+        }
+        for (id, mut frame) in batch {
+            self.accept_incoming_frame_from(&frame, Some(&id));
+            frame.zeroize();
+        }
     }
 
     /// Decrypt one inbound frame the same way for the hidden service and a
     /// relay fetch. Status stays short: no frame bytes and no decrypt detail.
     fn accept_incoming_frame(&mut self, frame: &[u8]) {
+        self.accept_incoming_frame_from(frame, None);
+    }
+
+    fn accept_incoming_frame_from(&mut self, frame: &[u8], only_contact: Option<&str>) {
         let n = frame.len();
-        match self.try_decrypt_incoming(frame) {
+        match self.try_decrypt_incoming(frame, only_contact) {
             Ok((peer, text, contact_id, msg_number, display)) => {
                 if display {
                     // UI inbox may show plaintext; status/logs must not.
@@ -2620,7 +2743,22 @@ impl App {
                 self.push_msg("Incoming frame dropped (blocked contact)");
                 self.status_msg = format!("Dropped inbound (blocked, {n} B)");
             }
-            Err(e) if e == "no matching ratchet" && self.try_invite_hello(frame) => {
+            Err(e) if e == "queue-offer" => {
+                self.push_msg("Contact queue updated.");
+                self.status_msg = format!("Contact queue updated ({n} B)");
+            }
+            Err(e) if e == "queue-offer-unchanged" => {
+                self.status_msg = format!("Contact queue unchanged ({n} B)");
+            }
+            Err(e) if e == "queue-offer-refused" => {
+                self.push_msg("Contact queue offer refused.");
+                self.status_msg = format!("Contact queue offer refused ({n} B)");
+            }
+            Err(e)
+                if e == "no matching ratchet"
+                    && only_contact.is_none()
+                    && self.try_invite_hello(frame) =>
+            {
                 self.status_msg = format!("Invite reply received in band ({n} B)");
             }
             Err(_e) => {
@@ -2713,12 +2851,20 @@ impl App {
             let Ok(book) = TargetBook::from_bytes(&session.relay_targets) else {
                 return DepositHop::Skipped;
             };
-            let ids: Vec<&str> = session
+            let mut ids: Vec<&str> = session
                 .contacts
                 .iter()
                 .filter(|c| c.onion == onion)
                 .map(|c| c.id.as_str())
                 .collect();
+            let queue_id = QueueBook::from_bytes(&session.contact_queues)
+                .ok()
+                .and_then(|queues| queues.contact_for_peer(onion).map(str::to_string));
+            if let Some(id) = queue_id.as_deref() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
             book.cards_for_ids(&ids)
         };
         self.deposit_targets(&targets, frame, down)
@@ -3335,6 +3481,7 @@ impl App {
     fn try_decrypt_incoming(
         &mut self,
         transport_frame: &[u8],
+        only_contact: Option<&str>,
     ) -> Result<(String, String, String, u32, bool), String> {
         let FrameV3 {
             hint,
@@ -3357,13 +3504,22 @@ impl App {
         // Named hint: sender's static x25519. Sealed (empty) hint: trial-decrypt
         // active contact first, then verified, then the rest — AEAD failure does
         // not commit ratchet state, so wrong contacts stay untouched.
-        let order = inbound_contact_order(&contacts, &hint, active_id.as_deref(), &verified_ids);
+        let mut order =
+            inbound_contact_order(&contacts, &hint, active_id.as_deref(), &verified_ids);
+        if let Some(only) = only_contact {
+            order.retain(|idx| contacts.get(*idx).is_some_and(|c| c.id == only));
+        }
         for idx in order {
             let c = &contacts[idx];
             // Fail-closed block: do not decrypt or display for blocked contacts.
             match session.inbound_deny_policy(&c.id) {
                 InboundDenyPolicy::DropNoDecrypt => {
                     if hint.len() == 32 && c.x25519.as_slice() == hint.as_slice() {
+                        return Err("blocked".into());
+                    }
+                    // A frame on this contact's own queue onion is theirs even
+                    // when the hint is empty. Do not open it.
+                    if only_contact == Some(c.id.as_str()) {
                         return Err("blocked".into());
                     }
                     // Sealed frames have no cleartext sender id — skip blocked
@@ -3394,6 +3550,17 @@ impl App {
                     let Ok(mut pt) = unpadded else {
                         return Err("bad padding".into());
                     };
+                    let contact_id = c.id.clone();
+                    let peer_ed = c.ed25519;
+                    let decision = queue_offer_decision(session, &contact_id, &peer_ed, &pt);
+                    if decision != OfferDecision::NotAnOffer {
+                        pt.zeroize();
+                        session.set_ratchet_bytes(&contact_id, take_zeroizing_vec(r.to_bytes()));
+                        if let Some(key) = self.store_key.as_deref() {
+                            let _ = save_session_with_key(Path::new(DATA_DIR), key, session);
+                        }
+                        return Err(offer_decision_token(decision).into());
+                    }
                     // Neutralise terminal control / bidi characters before the text
                     // can reach any widget; zeroize intermediate copies.
                     let text = {
@@ -3405,7 +3572,6 @@ impl App {
                         safe
                     };
                     pt.zeroize();
-                    let contact_id = c.id.clone();
                     session.set_ratchet_bytes(&contact_id, take_zeroizing_vec(r.to_bytes()));
                     let label = if c.display_name.is_empty() {
                         contact_id.clone()
@@ -3758,6 +3924,417 @@ impl App {
         true
     }
 
+    /// Where a frame for this contact goes.
+    ///
+    /// No stored peer queue: the introduction onion. A stored queue that is
+    /// not a v3 onion, or a queue record that does not parse, returns an
+    /// empty string so the send refuses. It does not fall back to the
+    /// introduction onion.
+    fn outbound_onion_for(&self, contact: &PersistedContact) -> String {
+        let Some(session) = self.session.as_ref() else {
+            return String::new();
+        };
+        let Ok(book) = QueueBook::from_bytes(&session.contact_queues) else {
+            return String::new();
+        };
+        match book.peer_onion(&contact.id) {
+            Some(onion) if is_onion_destination(&onion) => onion,
+            Some(_) => String::new(),
+            None => contact.onion.clone(),
+        }
+    }
+
+    /// Seal `plaintext`, commit the frame and the new ratchet, and mirror both
+    /// into the in-memory session. Does not open a socket.
+    fn commit_plaintext(
+        &mut self,
+        contact: &PersistedContact,
+        plaintext: &[u8],
+    ) -> Result<(String, Vec<u8>, u32), ()> {
+        let dest = self.outbound_onion_for(contact);
+        if !is_onion_destination(&dest) {
+            self.push_msg("Send refused: contact queue address is not a v3 onion.");
+            return Err(());
+        }
+        let (frame, rbytes, step) = {
+            let session = match self.session.as_mut() {
+                Some(s) => s,
+                None => return Err(()),
+            };
+            let local = session.identity.identity();
+            let mut ratchet = if let Some((_, bytes)) =
+                session.ratchets.iter().find(|(id, _)| id == &contact.id)
+            {
+                match DoubleRatchet::from_bytes(bytes) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.push_msg("Ratchet restore failed.");
+                        return Err(());
+                    }
+                }
+            } else if contact.x25519 != [0u8; 32] {
+                let mut shared =
+                    match local.x25519_dh_checked(&x25519_dalek::PublicKey::from(contact.x25519)) {
+                        Some(s) => s,
+                        None => {
+                            self.push_msg("Contact key rejected (invalid).");
+                            return Err(());
+                        }
+                    };
+                let mut r = DoubleRatchet::new();
+                r.init_directional(&shared, &local.x25519_public_bytes(), &contact.x25519);
+                shared.zeroize();
+                r
+            } else {
+                self.push_msg("No ratchet for contact — add via :add-contact <signed link>.");
+                return Err(());
+            };
+
+            let named_hint = local.x25519_public_bytes();
+            let use_sealed = self.sealed_send;
+            let hint: &[u8] = if use_sealed { &[] } else { &named_hint };
+            let (mut msg_key, step) = ratchet.ratchet_send();
+            let sender_dh = ratchet.public_key().to_bytes();
+            let epoch_start = ratchet.epoch_start();
+            let aad = build_wire_aad_v3(hint, step, epoch_start, &sender_dh);
+            let mut padded = match pad_message(plaintext) {
+                Ok(p) => p,
+                Err(_) => {
+                    msg_key.zeroize();
+                    self.push_msg("Send refused: message too long.");
+                    return Err(());
+                }
+            };
+            let sealed = encrypt_with_key(&msg_key, &padded, &aad);
+            padded.zeroize();
+            msg_key.zeroize();
+            let ct = match sealed {
+                Ok(c) => c,
+                Err(_) => {
+                    self.push_msg("Encrypt failed.");
+                    return Err(());
+                }
+            };
+            let frame = if use_sealed {
+                frame_v3_sealed(step, epoch_start, &sender_dh, &ct)
+            } else {
+                frame_v3(&named_hint, step, epoch_start, &sender_dh, &ct)
+            };
+            (frame, ratchet.to_bytes(), step)
+        };
+
+        let Some(key) = self.store_key.as_deref() else {
+            self.push_msg("Send aborted: session locked.");
+            return Err(());
+        };
+        match commit_outgoing_with_key(
+            Path::new(DATA_DIR),
+            key,
+            &contact.id,
+            rbytes.to_vec(),
+            &dest,
+            frame.clone(),
+        ) {
+            Ok(()) => {}
+            Err(e) if e == ERR_QUEUE_FULL => {
+                self.push_msg("Send aborted: outgoing queue full. Run :retry once Tor is up.");
+                return Err(());
+            }
+            Err(_) => {
+                self.push_msg("Send aborted: durable commit failed.");
+                return Err(());
+            }
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.set_ratchet_bytes(&contact.id, take_zeroizing_vec(rbytes));
+            let _ = session.queue_pending(&dest, frame.clone());
+        }
+        Ok((dest, frame, step))
+    }
+
+    fn queue_status_line(&self) -> String {
+        let Some(session) = self.session.as_ref() else {
+            return "queues locked".into();
+        };
+        let Ok(book) = QueueBook::from_bytes(&session.contact_queues) else {
+            return "queues refused".into();
+        };
+        let s = book.stats();
+        format!(
+            "queues inboxes={} peers={} announced={} published={} cap={}",
+            s.inboxes,
+            s.peers,
+            s.announced,
+            self.contact_hs.len(),
+            contact_queue::MAX_CONTACT_QUEUES
+        )
+    }
+
+    /// Generate, publish, and offer queue onions for verified contacts.
+    ///
+    /// Counts only. Onion addresses are not included.
+    fn sync_contact_queues(&mut self) -> String {
+        if self.session.is_none() {
+            return "Unlock first.".into();
+        }
+        if self.hs.is_none() {
+            return "contact queues wait for :listen".into();
+        }
+        let (created, capped) = match self.ensure_verified_inboxes() {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (published, refused) = self.publish_missing_queues();
+        let offers = self.queue_unannounced_offers();
+        let mut line = self.queue_status_line();
+        if created > 0 || capped || published > 0 || refused > 0 || offers > 0 {
+            line = format!(
+                "{line} (new {created}, published {published}, offers {offers}, refused {refused}{})",
+                if capped { ", cap" } else { "" }
+            );
+        }
+        line
+    }
+
+    fn ensure_verified_inboxes(&mut self) -> Result<(usize, bool), String> {
+        let (bytes, created, capped) = {
+            let Some(session) = self.session.as_ref() else {
+                return Err("Unlock first.".into());
+            };
+            let mut book = QueueBook::from_bytes(&session.contact_queues)
+                .map_err(|_| "contact queues refused".to_string())?;
+            let external = queue_external_onions(session);
+            let ids: Vec<String> = session
+                .contacts
+                .iter()
+                .filter(|c| {
+                    session.is_verified_id(&c.id)
+                        && !session.is_blocked_id(&c.id)
+                        && c.ed25519 != [0u8; 32]
+                })
+                .map(|c| c.id.clone())
+                .collect();
+            let mut created = 0usize;
+            let mut capped = false;
+            for id in &ids {
+                match book.ensure_inbox(id, &external) {
+                    Ok(true) => created += 1,
+                    Ok(false) => {}
+                    Err("contact queue cap") => {
+                        capped = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            (book.to_bytes(), created, capped)
+        };
+        if created > 0 {
+            let session = self
+                .session
+                .as_mut()
+                .ok_or_else(|| "Unlock first.".to_string())?;
+            session.contact_queues.zeroize();
+            session.contact_queues = bytes;
+            if self.persist_session().is_err() {
+                return Err("contact queue keys were not saved".into());
+            }
+        }
+        Ok((created, capped))
+    }
+
+    fn publish_missing_queues(&mut self) -> (usize, usize) {
+        let published_ids: Vec<String> = self
+            .contact_hs
+            .iter()
+            .map(|s| s.contact_id.clone())
+            .collect();
+        let todo: Vec<(String, String, Vec<u8>)> = {
+            let Some(session) = self.session.as_ref() else {
+                return (0, 0);
+            };
+            let Ok(book) = QueueBook::from_bytes(&session.contact_queues) else {
+                return (0, 0);
+            };
+            let mut todo: Vec<(String, String, Vec<u8>)> = Vec::new();
+            for c in &session.contacts {
+                if published_ids.iter().any(|id| id == &c.id) {
+                    continue;
+                }
+                if !session.is_verified_id(&c.id) || session.is_blocked_id(&c.id) {
+                    continue;
+                }
+                if let Some(material) = book.inbox(&c.id) {
+                    todo.push((c.id.clone(), material.onion, material.key_spec.to_vec()));
+                }
+            }
+            todo
+        };
+        let mut published = 0usize;
+        let mut refused = 0usize;
+        for (id, onion, key) in todo {
+            let key = Zeroizing::new(key);
+            match start_hidden_service_with_key(SOCKS_HOST, CONTROL_PORT, Some(key.as_slice())) {
+                Ok((hs, mut returned)) => {
+                    returned.zeroize();
+                    if hs.onion == onion {
+                        self.contact_hs.push(ContactQueueService {
+                            contact_id: id,
+                            drops_seen: 0,
+                            hs,
+                        });
+                        published += 1;
+                    } else {
+                        drop(hs);
+                        refused += 1;
+                    }
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        (published, refused)
+    }
+
+    /// Queue an offer for each published inbox that the peer has not been
+    /// told about. The offer is a ratchet message, so it waits out send
+    /// jitter the same way a chat message does.
+    fn queue_unannounced_offers(&mut self) -> usize {
+        // Same gate as a chat send: no ratchet step while Tor is down.
+        // Bridge hold still commits; the frame waits in the durable queue.
+        if self.tor_status != TorStatus::Available
+            || self.net.require_messenger_transport().is_err()
+        {
+            return 0;
+        }
+        let ids: Vec<String> = self
+            .contact_hs
+            .iter()
+            .map(|s| s.contact_id.clone())
+            .collect();
+        let mut sent = 0usize;
+        for id in ids {
+            let contact = {
+                let Some(session) = self.session.as_ref() else {
+                    return sent;
+                };
+                let Ok(book) = QueueBook::from_bytes(&session.contact_queues) else {
+                    return sent;
+                };
+                if book.is_announced(&id) {
+                    continue;
+                }
+                let Some(contact) = session.contacts.iter().find(|c| c.id == id).cloned() else {
+                    continue;
+                };
+                if !session.is_verified_id(&id)
+                    || session.is_blocked_id(&id)
+                    || contact.ed25519 == [0u8; 32]
+                {
+                    continue;
+                }
+                let our_ed = session.identity.identity().ed25519_public_bytes();
+                let Some(payload) = book.offer_payload(&id, &our_ed, &contact.ed25519) else {
+                    continue;
+                };
+                (contact, payload)
+            };
+            let (contact, mut payload) = contact;
+            let committed = self.commit_plaintext(&contact, &payload);
+            payload.zeroize();
+            let (dest, mut frame, step) = match committed {
+                Ok(v) => v,
+                Err(()) => continue,
+            };
+            let marked = if let Some(session) = self.session.as_mut() {
+                match QueueBook::from_bytes(&session.contact_queues) {
+                    Ok(mut book) => {
+                        let ok = book.mark_announced(&contact.id);
+                        session.contact_queues.zeroize();
+                        session.contact_queues = book.to_bytes();
+                        ok
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if !marked || self.persist_session().is_err() {
+                frame.zeroize();
+                continue;
+            }
+            if self.send_jitter_secs > 0 {
+                let label = if contact.display_name.is_empty() {
+                    contact.id.clone()
+                } else {
+                    contact.display_name.clone()
+                };
+                self.held_sends.push(HeldSend {
+                    due: Instant::now() + sample_send_delay(self.send_jitter_secs),
+                    contact_id: contact.id.clone(),
+                    onion: dest,
+                    frame,
+                    peer_label: label,
+                    msg_number: step,
+                });
+            } else {
+                frame.zeroize();
+            }
+            sent += 1;
+        }
+        sent
+    }
+
+    fn handle_queues(&mut self, args: &str) {
+        if self.session.is_none() {
+            self.status_msg = "Unlock first.".into();
+            self.push_msg(self.status_msg.clone());
+            return;
+        }
+        match args.trim() {
+            "" | "status" => {
+                let line = self.queue_status_line();
+                self.status_msg = line.clone();
+                self.push_msg(line);
+            }
+            "send" => {
+                if self.hs.is_none() {
+                    self.status_msg = "Listen first (:listen), then :queues send.".into();
+                    self.push_msg(self.status_msg.clone());
+                    return;
+                }
+                if let Some(session) = self.session.as_mut() {
+                    if let Ok(mut book) = QueueBook::from_bytes(&session.contact_queues) {
+                        book.clear_announced();
+                        session.contact_queues.zeroize();
+                        session.contact_queues = book.to_bytes();
+                    } else {
+                        self.status_msg = "queues refused".into();
+                        self.push_msg(self.status_msg.clone());
+                        return;
+                    }
+                }
+                if self.persist_session().is_err() {
+                    self.status_msg = "contact queues were not saved".into();
+                    self.push_msg(self.status_msg.clone());
+                    return;
+                }
+                let line = self.sync_contact_queues();
+                self.status_msg = line.clone();
+                self.push_msg(line);
+                if self.tor_status == TorStatus::Available
+                    && self.net.require_messenger_transport().is_ok()
+                    && self.bridges_hold_reason().is_none()
+                {
+                    self.retry_pending(false);
+                }
+            }
+            _ => {
+                self.status_msg = "Usage: :queues  |  :queues send".into();
+                self.push_msg(self.status_msg.clone());
+            }
+        }
+    }
+
     fn send_text(&mut self, text: &str, allow_unverified: bool) {
         if let Err(e) = self.net.require_messenger_transport() {
             self.status_msg = format!("Send refused: {e}");
@@ -3822,106 +4399,10 @@ impl App {
             contact.display_name.clone()
         };
 
-        let (frame, rbytes, msg_number) = {
-            let session = match self.session.as_mut() {
-                Some(s) => s,
-                None => return,
-            };
-            let local = session.identity.identity();
-            let mut ratchet = if let Some((_, bytes)) =
-                session.ratchets.iter().find(|(id, _)| id == &contact.id)
-            {
-                match DoubleRatchet::from_bytes(bytes) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        self.push_msg("Ratchet restore failed.");
-                        return;
-                    }
-                }
-            } else if contact.x25519 != [0u8; 32] {
-                let mut shared =
-                    match local.x25519_dh_checked(&x25519_dalek::PublicKey::from(contact.x25519)) {
-                        Some(s) => s,
-                        None => {
-                            self.push_msg("Contact key rejected (invalid).");
-                            return;
-                        }
-                    };
-                let mut r = DoubleRatchet::new();
-                r.init_directional(&shared, &local.x25519_public_bytes(), &contact.x25519);
-                shared.zeroize();
-                r
-            } else {
-                self.push_msg("No ratchet for contact — add via :add-contact <signed link>.");
-                return;
-            };
-
-            // Sealed-sender: empty cleartext hint + matching empty AAD hint.
-            // Named fallback (`:sealed off`) keeps the static x25519 hint for
-            // peers / tooling that still route by header identity.
-            let named_hint = local.x25519_public_bytes();
-            let use_sealed = self.sealed_send;
-            let hint: &[u8] = if use_sealed { &[] } else { &named_hint };
-            let (mut msg_key, step) = ratchet.ratchet_send();
-            let sender_dh = ratchet.public_key().to_bytes();
-            let epoch_start = ratchet.epoch_start();
-            let aad = build_wire_aad_v3(hint, step, epoch_start, &sender_dh);
-            let mut padded = match pad_message(text.as_bytes()) {
-                Ok(p) => p,
-                Err(_) => {
-                    msg_key.zeroize();
-                    self.push_msg("Send refused: message too long.");
-                    return;
-                }
-            };
-            let sealed = encrypt_with_key(&msg_key, &padded, &aad);
-            padded.zeroize();
-            msg_key.zeroize();
-            let ct = match sealed {
-                Ok(c) => c,
-                Err(_) => {
-                    self.push_msg("Encrypt failed.");
-                    return;
-                }
-            };
-            let frame = if use_sealed {
-                frame_v3_sealed(step, epoch_start, &sender_dh, &ct)
-            } else {
-                frame_v3(&named_hint, step, epoch_start, &sender_dh, &ct)
-            };
-            let rbytes = ratchet.to_bytes();
-            (frame, rbytes, step)
+        let (dest, frame, msg_number) = match self.commit_plaintext(&contact, text.as_bytes()) {
+            Ok(v) => v,
+            Err(()) => return,
         };
-
-        // H3: durable queue commit before Tor send.
-        let Some(key) = self.store_key.as_deref() else {
-            self.push_msg("Send aborted: session locked.");
-            return;
-        };
-        match commit_outgoing_with_key(
-            Path::new(DATA_DIR),
-            key,
-            &contact.id,
-            rbytes.to_vec(),
-            &contact.onion,
-            frame.clone(),
-        ) {
-            Ok(()) => {}
-            Err(e) if e == ERR_QUEUE_FULL => {
-                self.push_msg("Send aborted: outgoing queue full. Run :retry once Tor is up.");
-                return;
-            }
-            Err(_) => {
-                self.push_msg("Send aborted: durable commit failed.");
-                return;
-            }
-        }
-
-        // Mirror commit into in-memory session.
-        if let Some(session) = self.session.as_mut() {
-            session.set_ratchet_bytes(&contact.id, take_zeroizing_vec(rbytes));
-            let _ = session.queue_pending(&contact.onion, frame.clone());
-        }
 
         if self.send_jitter_secs > 0 {
             let due = Instant::now() + sample_send_delay(self.send_jitter_secs);
@@ -3934,7 +4415,7 @@ impl App {
             self.held_sends.push(HeldSend {
                 due,
                 contact_id: contact.id.clone(),
-                onion: contact.onion.clone(),
+                onion: dest.clone(),
                 frame,
                 peer_label,
                 msg_number,
@@ -3957,11 +4438,11 @@ impl App {
             return;
         }
 
-        let isol = self.socks_isolation_creds_for(Some(&contact.id), &contact.onion);
+        let isol = self.socks_isolation_creds_for(Some(&contact.id), &dest);
         let sent_ok = socks5_send(
             SOCKS_HOST,
             self.socks_port,
-            &contact.onion,
+            &dest,
             80,
             &frame,
             isol.as_ref(),
@@ -3969,7 +4450,7 @@ impl App {
         .is_ok();
         if sent_ok {
             if let Some(session) = self.session.as_mut() {
-                session.ack_pending_frame(&contact.onion, &frame);
+                session.ack_pending_frame(&dest, &frame);
             }
             let _ = self.persist_session();
             let frame_len = frame.len();
@@ -4239,6 +4720,16 @@ impl App {
                 };
                 self.status_msg = format!("{verb} SAS {label} (send allowed)");
                 self.push_msg(self.status_msg.clone());
+                if self.hs.is_some() {
+                    let queues = self.sync_contact_queues();
+                    self.push_msg(queues);
+                    if self.tor_status == TorStatus::Available
+                        && self.net.require_messenger_transport().is_ok()
+                        && self.bridges_hold_reason().is_none()
+                    {
+                        self.retry_pending(false);
+                    }
+                }
             }
             Err(_) => self.status_msg = "Failed to persist verified set.".into(),
         }
@@ -4306,11 +4797,15 @@ impl App {
             .and_then(|s| s.contacts.iter().find(|c| c.id == id))
             .map(|c| Self::contact_sas_short(c).to_string())
             .unwrap_or_else(|| id.clone());
+        let drop_id = id.clone();
         let newly = self
             .session
             .as_mut()
             .map(|s| s.block_contact_id(id))
             .unwrap_or(false);
+        // Stop accepting on a queue we will not open. The key stays in the
+        // book so a later :unblock and :listen can publish it again.
+        self.contact_hs.retain(|s| s.contact_id != drop_id);
         match self.persist_session() {
             Ok(()) => {
                 let verb = if newly { "Blocked" } else { "Already blocked" };
@@ -4589,6 +5084,9 @@ impl App {
             "contacts={contacts} · blocked={blocked} · muted={muted} · unverified={unverified}"
         ));
         if unlocked {
+            self.push_msg(self.queue_status_line());
+        }
+        if unlocked {
             let clock = if self.clock_behind_secs.is_some() {
                 "behind"
             } else {
@@ -4685,8 +5183,7 @@ impl App {
                 self.relay_poll.set_off();
                 self.relay_poll_said = None;
                 self.held_sends.clear();
-                self.hs = None;
-                self.hs_drops_seen = 0;
+                self.drop_hidden_services();
                 wipe_local_sensitive();
                 if let Some(mut s) = self.session.take() {
                     s.wipe_memory_secure();
@@ -4872,6 +5369,9 @@ impl App {
                     "  :jitter [off|30s|2m]    random delay before each send (default off)",
                 );
                 self.push_msg("  :sealed [on|off]        empty-hint sealed sender (default on)");
+                self.push_msg(
+                    "  :queues [send]          per-contact onion queues (separate from the introduction onion)",
+                );
                 self.push_msg("  :block / :unblock [id]  refuse send + drop inbound (fail-closed)");
                 self.push_msg("  :mute / :unmute [id]    suppress inbound UI (decrypt for sync)");
                 self.push_msg("  :blocked                list blocked + muted ids");
@@ -5067,6 +5567,10 @@ impl App {
             other if other == ":jitter" || other.starts_with(":jitter ") => {
                 let args = other.strip_prefix(":jitter").unwrap_or("").trim();
                 self.handle_jitter(args);
+            }
+            other if other == ":queues" || other.starts_with(":queues ") => {
+                let args = other.strip_prefix(":queues").unwrap_or("").trim();
+                self.handle_queues(args);
             }
             other if other == ":sealed" || other.starts_with(":sealed ") => {
                 let args = other.strip_prefix(":sealed").unwrap_or("").trim();
@@ -7241,6 +7745,31 @@ mod tests {
         let mut app = locked_app();
         app.handle_deadman("off");
         assert_eq!(app.status_msg, UNLOCK_TO_DISABLE);
+    }
+
+    #[test]
+    fn queues_status_omits_addresses_and_a_bad_book_refuses_the_intro() {
+        let mut locked = locked_app();
+        locked.handle_command(":queues");
+        assert_eq!(locked.status_msg, "Unlock first.");
+        locked.handle_command(":help");
+        assert!(locked.messages.iter().any(|m| m.text.contains(":queues")));
+
+        let mut app = demo_app(true, TorStatus::Available);
+        app.handle_command(":queues");
+        assert!(app.status_msg.starts_with("queues inboxes="));
+        assert!(!app.status_msg.contains(".onion"));
+        let contact = app.selected_contact_record().unwrap().clone();
+        assert_eq!(app.outbound_onion_for(&contact), contact.onion);
+
+        app.session.as_mut().unwrap().contact_queues = b"not-a-book".to_vec();
+        assert!(
+            app.outbound_onion_for(&contact).is_empty(),
+            "a queue record that does not parse must not fall back to the introduction onion"
+        );
+        app.handle_command(":queues");
+        assert_eq!(app.status_msg, "queues refused");
+        assert!(app.messages.iter().all(|m| !m.text.contains("not-a-book")));
     }
 
     #[test]
