@@ -7,6 +7,8 @@ mod binary_check;
 mod bridges;
 mod clock_check;
 mod contact_link;
+/// Per-contact Tor queue onions, separate from the introduction onion.
+pub mod contact_queue;
 mod deadman;
 /// Cross-device ratchet export gate shared with the Android shell.
 pub mod device_export;

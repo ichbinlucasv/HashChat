@@ -58,7 +58,13 @@
 //! only. The next-due time is not stored, so unlock does not fetch by itself.
 //! Extreme saves 0. A backup saves 0, so a restored profile does not start
 //! polling until the user turns it on again.
-//! Load accepts v1–v15; save always writes v15. Older blobs load empty deny lists;
+//! v16 = + per-contact queue onions ([`crate::contact_queue::QueueBook`],
+//! length-prefixed bytes; empty = none). Each verified contact can have its
+//! own inbox key and the peer's queue address. The inbox key is a Tor
+//! expanded secret. Extreme saves the record empty. A backup leaves it out,
+//! so a restored profile generates new queues instead of publishing the same
+//! onions as a machine that might still be running.
+//! Load accepts v1–v16; save always writes v16. Older blobs load empty deny lists;
 //! pre-v6 contacts are treated as **verified** for continuity (new `:add-contact`
 //! entries start unverified). Pre-v7 loads default idle lock to 5 minutes.
 //!
@@ -74,7 +80,8 @@
 //! [`NetConfig`], [`save_session`] persists **identity + onion + net prefs +
 //! disappear TTL + idle lock timeout + send jitter only**. Contacts, ratchets, pending frames, blocked/muted, and
 //! verified lists, invites, and relay tokens are written as empty, and the
-//! relay poll interval is written off (blob stays v15). Trade-off: smaller
+//! relay poll interval is written off, and per-contact queue keys are written
+//! empty (blob stays v16). Trade-off: smaller
 //! at-rest footprint and no multi-session contact/deny/verify continuity — the user
 //! must re-add contacts (and re-block / re-verify if needed) after restart. Tor 1:1
 //! messaging for the **current** process session is unchanged (in-memory
@@ -126,6 +133,7 @@ const BLOB_VERSION_V12: u8 = 12;
 const BLOB_VERSION_V13: u8 = 13;
 const BLOB_VERSION_V14: u8 = 14;
 const BLOB_VERSION_V15: u8 = 15;
+const BLOB_VERSION_V16: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersistMode {
@@ -310,6 +318,10 @@ pub struct SessionState {
     /// token. Extreme and a backup write 0. Out of range loads as 0.
     #[zeroize(skip)]
     pub relay_poll_secs: u32,
+    /// Per-contact queue onions ([`crate::contact_queue::QueueBook::to_bytes`]),
+    /// or empty. Inbox private keys are in here. v16+. Extreme and a backup
+    /// write this empty.
+    pub contact_queues: Vec<u8>,
 }
 
 impl SessionState {
@@ -334,6 +346,7 @@ impl SessionState {
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
             relay_poll_secs: 0,
+            contact_queues: Vec::new(),
         }
     }
 
@@ -359,6 +372,7 @@ impl SessionState {
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
             relay_poll_secs: 0,
+            contact_queues: Vec::new(),
         }
     }
 
@@ -420,6 +434,9 @@ impl SessionState {
             }
             if identity_changed {
                 self.verified_ids.retain(|v| v != &id);
+                // The old offer was signed for the old key, and the old queue
+                // address must not stay as a send destination.
+                self.revise_contact_queue(|book| book.forget_peer(&id));
             }
             let verified = self.is_verified_id(&id);
             return ContactUpsert {
@@ -744,6 +761,10 @@ impl SessionState {
             return false;
         };
         let onion = self.contacts[pos].onion.clone();
+        let mut peer_queue = None;
+        self.revise_contact_queue(|book| {
+            peer_queue = book.remove(id);
+        });
         {
             let c = &mut self.contacts[pos];
             c.x25519.zeroize();
@@ -764,16 +785,24 @@ impl SessionState {
         }
         self.ratchets = kept_ratchets;
 
-        if !onion.is_empty() {
+        if !onion.is_empty() || peer_queue.is_some() {
             let mut kept_pending: Vec<(String, Vec<u8>)> = Vec::with_capacity(self.pending.len());
             for (dest, mut frame) in self.pending.drain(..) {
-                if dest == onion || dest.eq_ignore_ascii_case(&onion) {
+                let to_intro =
+                    !onion.is_empty() && (dest == onion || dest.eq_ignore_ascii_case(&onion));
+                let to_queue = peer_queue
+                    .as_ref()
+                    .is_some_and(|p| dest == *p || dest.eq_ignore_ascii_case(p));
+                if to_intro || to_queue {
                     frame.zeroize();
                 } else {
                     kept_pending.push((dest, frame));
                 }
             }
             self.pending = kept_pending;
+        }
+        if let Some(mut peer) = peer_queue {
+            peer.zeroize();
         }
 
         self.blocked_ids.retain(|b| b != id);
@@ -835,6 +864,7 @@ impl SessionState {
             relay_inbox: Vec::new(),
             relay_targets: Vec::new(),
             relay_poll_secs: 0,
+            contact_queues: Vec::new(),
         }
     }
 
@@ -870,6 +900,21 @@ impl SessionState {
         self.relay_targets.zeroize();
         self.relay_targets.clear();
         self.relay_poll_secs = 0;
+        self.contact_queues.zeroize();
+        self.contact_queues.clear();
+    }
+
+    /// Edit the queue book. A record that does not parse is dropped: a
+    /// corrupt book must not keep an onion key we can no longer check.
+    fn revise_contact_queue(&mut self, f: impl FnOnce(&mut crate::contact_queue::QueueBook)) {
+        let Ok(mut book) = crate::contact_queue::QueueBook::from_bytes(&self.contact_queues) else {
+            self.contact_queues.zeroize();
+            self.contact_queues.clear();
+            return;
+        };
+        f(&mut book);
+        self.contact_queues.zeroize();
+        self.contact_queues = book.to_bytes();
     }
 }
 
@@ -944,7 +989,7 @@ pub(crate) fn serialize_blob(state: &SessionState) -> Vec<u8> {
 
 fn serialize_blob_at(state: &SessionState, now_unix: u64) -> Vec<u8> {
     let mut plain = Vec::new();
-    plain.push(BLOB_VERSION_V15);
+    plain.push(BLOB_VERSION_V16);
     plain.extend_from_slice(&state.identity.seed);
     write_len_str(&mut plain, &state.identity.onion);
     write_len_bytes(&mut plain, &state.identity.onion_key);
@@ -1035,6 +1080,9 @@ fn serialize_blob_at(state: &SessionState, now_unix: u64) -> Vec<u8> {
     let poll = crate::relay::RelayPoll::from_saved(state.relay_poll_secs).interval_secs();
     plain.extend_from_slice(&poll.to_be_bytes());
 
+    // per-contact queue onions (v16+). Empty book is a 4-byte zero length.
+    write_len_bytes(&mut plain, &state.contact_queues);
+
     plain
 }
 
@@ -1043,7 +1091,7 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         return Err("empty state blob");
     }
     let ver = plain[0];
-    if !(BLOB_VERSION_V1..=BLOB_VERSION_V15).contains(&ver) {
+    if !(BLOB_VERSION_V1..=BLOB_VERSION_V16).contains(&ver) {
         return Err("bad state blob version");
     }
     if plain.len() < 33 {
@@ -1277,6 +1325,20 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         0
     };
 
+    // v16: per-contact queues. Older blobs have none. A record that does not
+    // parse fails the load, so a swapped onion key cannot be treated as empty
+    // and then overwritten on the next save.
+    let contact_queues = if ver >= BLOB_VERSION_V16 {
+        let mut raw = read_len_bytes(plain, &mut pos)?;
+        if crate::contact_queue::QueueBook::from_bytes(&raw).is_err() {
+            raw.zeroize();
+            return Err("bad contact queue record");
+        }
+        raw
+    } else {
+        Vec::new()
+    };
+
     if pos != plain.len() {
         return Err("trailing junk in state blob");
     }
@@ -1301,6 +1363,7 @@ pub(crate) fn deserialize_blob(plain: &[u8]) -> Result<SessionState, &'static st
         relay_inbox,
         relay_targets,
         relay_poll_secs,
+        contact_queues,
     })
 }
 
@@ -3326,16 +3389,29 @@ mod tests {
             SessionState::from_identity(IdentityOnionState::from_identity(&id, "p.onion", vec![]));
         session.relay_poll_secs = 120;
         let mut plain = serialize_blob_at(&session, 1_000);
-        assert_eq!(plain[0], BLOB_VERSION_V15);
-        assert_eq!(&plain[plain.len() - 4..], &120u32.to_be_bytes());
+        assert_eq!(plain[0], BLOB_VERSION_V16);
+        // Empty queue book is a trailing u32 length of 0. The poll sits just before it.
+        assert_eq!(&plain[plain.len() - 4..], &0u32.to_be_bytes());
+        assert_eq!(
+            &plain[plain.len() - 8..plain.len() - 4],
+            &120u32.to_be_bytes()
+        );
         let loaded = deserialize_blob(&plain).unwrap();
         assert_eq!(loaded.relay_poll_secs, 120);
+        assert!(loaded.contact_queues.is_empty());
 
-        let end = plain.len();
-        plain[end - 4..].copy_from_slice(&1u32.to_be_bytes());
+        let poll_at = plain.len() - 8;
+        plain[poll_at..poll_at + 4].copy_from_slice(&1u32.to_be_bytes());
         assert_eq!(deserialize_blob(&plain).unwrap().relay_poll_secs, 0);
-        plain[end - 4..].copy_from_slice(&1800u32.to_be_bytes());
+        plain[poll_at..poll_at + 4].copy_from_slice(&1800u32.to_be_bytes());
         assert_eq!(deserialize_blob(&plain).unwrap().relay_poll_secs, 1800);
+
+        // v15 has no queue-book length. Drop those four bytes and the poll is last.
+        plain[0] = BLOB_VERSION_V15;
+        plain.truncate(plain.len() - 4);
+        let v15 = deserialize_blob(&plain).unwrap();
+        assert_eq!(v15.relay_poll_secs, 1800);
+        assert!(v15.contact_queues.is_empty());
 
         plain[0] = BLOB_VERSION_V14;
         plain.truncate(plain.len() - 4);
@@ -3346,6 +3422,97 @@ mod tests {
         session.net.set_posture(PostureProfile::Extreme);
         assert_eq!(session.for_disk().relay_poll_secs, 0);
         assert_eq!(session.relay_poll_secs, 300);
+    }
+
+    #[test]
+    fn contact_queues_roundtrip_extreme_strips_them_and_delete_drops_the_peer() {
+        use crate::contact_queue::{OfferDecision, QueueBook};
+        let id = LongTermIdentity::from_seed([0x51; 32]);
+        let mut session =
+            SessionState::from_identity(IdentityOnionState::from_identity(&id, "me.onion", vec![]));
+        let mut ours = QueueBook::default();
+        ours.ensure_inbox("bob", &[]).unwrap();
+        let payload = ours.offer_payload("bob", &[1u8; 32], &[2u8; 32]).unwrap();
+        let mut book = QueueBook::default();
+        book.ensure_inbox("bob", &[]).unwrap();
+        assert_eq!(
+            book.accept_offer("bob", &payload, &[2u8; 32], &[1u8; 32], &[]),
+            OfferDecision::Stored
+        );
+        let peer = book.peer_onion("bob").unwrap();
+        let intro = "bobintroaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        session.contacts.push(PersistedContact {
+            id: "bob".into(),
+            display_name: "SASBOB".into(),
+            onion: intro.into(),
+            x25519: [0x11; 32],
+            ed25519: [2u8; 32],
+        });
+        session.contact_queues = book.to_bytes();
+        session.queue_pending(&peer, vec![0xABu8; 8]);
+        session.queue_pending(intro, vec![0xCDu8; 8]);
+        session.queue_pending("other.onion", vec![0x11; 4]);
+
+        let loaded = deserialize_blob(&serialize_blob_at(&session, 1_000)).unwrap();
+        let loaded_book = QueueBook::from_bytes(&loaded.contact_queues).unwrap();
+        assert_eq!(
+            loaded_book.peer_onion("bob").as_deref(),
+            Some(peer.as_str())
+        );
+        assert_eq!(loaded_book.inbox_onion("bob"), book.inbox_onion("bob"));
+
+        session
+            .net
+            .set_posture(crate::net_mode::PostureProfile::Extreme);
+        assert!(session.for_disk().contact_queues.is_empty());
+        assert!(!session.contact_queues.is_empty(), "memory keeps the keys");
+        session
+            .net
+            .set_posture(crate::net_mode::PostureProfile::Standard);
+
+        assert!(session.delete_contact_secure("bob"));
+        assert!(QueueBook::from_bytes(&session.contact_queues)
+            .unwrap()
+            .inbox_onion("bob")
+            .is_none());
+        assert_eq!(session.pending.len(), 1);
+        assert_eq!(session.pending[0].0, "other.onion");
+
+        session.wipe_memory_secure();
+        assert!(session.contact_queues.is_empty());
+    }
+
+    #[test]
+    fn identity_change_forgets_the_peer_queue() {
+        use crate::contact_queue::{OfferDecision, QueueBook};
+        let id = LongTermIdentity::from_seed([0x52; 32]);
+        let mut session =
+            SessionState::from_identity(IdentityOnionState::from_identity(&id, "me.onion", vec![]));
+        let onion = "bobintroaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        let added = session.upsert_contact_from_link(onion, [3u8; 32], [4u8; 32], "SAS");
+        let mut peer_book = QueueBook::default();
+        peer_book.ensure_inbox("us", &[]).unwrap();
+        let payload = peer_book
+            .offer_payload("us", &[9u8; 32], &[4u8; 32])
+            .unwrap();
+        let mut book = QueueBook::default();
+        book.ensure_inbox(&added.id, &[]).unwrap();
+        book.mark_announced(&added.id);
+        assert_eq!(
+            book.accept_offer(&added.id, &payload, &[4u8; 32], &[9u8; 32], &[]),
+            OfferDecision::Stored
+        );
+        session.contact_queues = book.to_bytes();
+        let before = QueueBook::from_bytes(&session.contact_queues)
+            .unwrap()
+            .peer_onion(&added.id);
+        assert!(before.is_some());
+        // Same onion, different Ed25519: the SAS no longer applies.
+        session.upsert_contact_from_link(onion, [3u8; 32], [5u8; 32], "SAS2");
+        let after = QueueBook::from_bytes(&session.contact_queues).unwrap();
+        assert!(after.peer_onion(&added.id).is_none());
+        assert!(!after.is_announced(&added.id));
+        assert!(after.inbox_onion(&added.id).is_some());
     }
 
     #[test]

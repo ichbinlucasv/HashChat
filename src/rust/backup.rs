@@ -23,6 +23,9 @@
 //!   again after restore.
 //! - **The relay poll interval.** A restored profile stays on manual fetch
 //!   until the user turns the poll on again.
+//! - **Per-contact queue onion keys.** A restored copy would publish the
+//!   same queues as a machine that may still be running. After restore the
+//!   profile generates new queues and sends them again.
 //! - The save id and the wipe-settings record, which belong to the old machine.
 //!
 //! Extreme posture refuses to export: it keeps no contacts on disk, and a
@@ -79,6 +82,8 @@ fn backup_view(state: &SessionState) -> SessionState {
     s.relay_targets.zeroize();
     s.relay_targets.clear();
     s.relay_poll_secs = 0;
+    s.contact_queues.zeroize();
+    s.contact_queues.clear();
     s.save_id = None;
     s.wipe_settings = None;
     s
@@ -482,11 +487,19 @@ mod tests {
         book.insert("c1", &onion2, &"44".repeat(64)).unwrap();
         s.relay_targets = book.to_bytes();
         s.relay_poll_secs = 120;
+        let mut queues = crate::contact_queue::QueueBook::default();
+        queues.ensure_inbox("c1", &[]).unwrap();
+        let queue_key = queues.inbox("c1").unwrap().key_spec.to_vec();
+        s.contact_queues = queues.to_bytes();
         let file = export_backup(&s, PASS, 9).unwrap();
         assert!(!file.windows(16).any(|w| w == &s.relay_inbox[..16]));
+        assert!(!file
+            .windows(queue_key.len())
+            .any(|w| w == queue_key.as_slice()));
         let (opened, _) = open_backup(&file, PASS).unwrap();
         assert!(opened.relay_inbox.is_empty());
         assert!(opened.relay_targets.is_empty());
         assert_eq!(opened.relay_poll_secs, 0);
+        assert!(opened.contact_queues.is_empty());
     }
 }

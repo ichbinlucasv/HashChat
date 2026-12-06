@@ -69,15 +69,7 @@ pub fn sign_binding(
     x25519: &[u8; 32],
 ) -> Option<([u8; 64], [u8; 32])> {
     let spec = std::str::from_utf8(onion_key_spec).ok()?;
-    let b64 = spec.trim().strip_prefix(KEY_PREFIX)?;
-    let mut raw = base64_decode(b64)?;
-    if raw.len() != 64 {
-        raw.zeroize();
-        return None;
-    }
-    let mut arr = [0u8; 64];
-    arr.copy_from_slice(&raw);
-    raw.zeroize();
+    let mut arr = decode_onion_secret(spec)?;
     let esk = ExpandedSecretKey::from_bytes(&arr);
     arr.zeroize();
     let vk = VerifyingKey::from(&esk);
@@ -99,6 +91,73 @@ pub fn verify_binding(onion: &str, ed25519: &[u8; 32], x25519: &[u8; 32], sig: &
         &Signature::from_bytes(sig),
     )
     .is_ok()
+}
+
+/// 56-character v3 hostname (no `.onion`) for a service public key.
+pub(crate) fn v3_hostname(pubkey: &[u8; 32]) -> String {
+    let sum = v3_checksum(pubkey);
+    let mut raw = Vec::with_capacity(35);
+    raw.extend_from_slice(pubkey);
+    raw.push(sum[0]);
+    raw.push(sum[1]);
+    raw.push(3);
+    base32_encode(&raw)
+}
+
+/// `ED25519-V3:` spec Tor's `ADD_ONION` accepts for a 64-byte expanded secret.
+pub(crate) fn encode_onion_secret(expanded: &[u8; 64]) -> String {
+    format!("{KEY_PREFIX}{}", base64_encode(expanded))
+}
+
+/// Decode an `ED25519-V3:` spec into the 64-byte expanded secret.
+///
+/// The bytes are not clamped here. Callers that derive a public key must use
+/// the same expansion Tor uses (dalek clamps the scalar in `from_bytes`).
+pub(crate) fn decode_onion_secret(spec: &str) -> Option<[u8; 64]> {
+    let b64 = spec.trim().strip_prefix(KEY_PREFIX)?;
+    let mut raw = base64_decode(b64)?;
+    if raw.len() != 64 {
+        raw.zeroize();
+        return None;
+    }
+    let mut out = [0u8; 64];
+    out.copy_from_slice(&raw);
+    raw.zeroize();
+    Some(out)
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in data {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(A[((acc >> bits) & 31) as usize] as char);
+        }
+        acc &= (1 << bits) - 1;
+    }
+    if bits > 0 {
+        out.push(A[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().fold(0u32, |a, &b| (a << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..=chunk.len() {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+        for _ in chunk.len()..3 {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn base32_decode(s: &str) -> Option<Vec<u8>> {
@@ -151,41 +210,6 @@ pub(crate) mod test_support {
     use super::*;
     use sha2::Digest;
 
-    fn base32_encode(data: &[u8]) -> String {
-        const A: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
-        let mut out = String::new();
-        let (mut acc, mut bits) = (0u32, 0u32);
-        for &b in data {
-            acc = (acc << 8) | u32::from(b);
-            bits += 8;
-            while bits >= 5 {
-                bits -= 5;
-                out.push(A[((acc >> bits) & 31) as usize] as char);
-            }
-            acc &= (1 << bits) - 1;
-        }
-        if bits > 0 {
-            out.push(A[((acc << (5 - bits)) & 31) as usize] as char);
-        }
-        out
-    }
-
-    fn base64_encode(data: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in data.chunks(3) {
-            let n =
-                chunk.iter().fold(0u32, |a, &b| (a << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
-            for i in 0..=chunk.len() {
-                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
-            }
-            for _ in chunk.len()..3 {
-                out.push('=');
-            }
-        }
-        out
-    }
-
     /// (bare onion hostname, `ED25519-V3:` key spec) for a seed.
     pub(crate) fn onion_and_key(seed: u8) -> (String, String) {
         let h = Sha512::digest([seed; 32]);
@@ -193,13 +217,7 @@ pub(crate) mod test_support {
         arr.copy_from_slice(&h);
         let esk = ExpandedSecretKey::from_bytes(&arr);
         let pk = VerifyingKey::from(&esk).to_bytes();
-        let sum = super::v3_checksum(&pk);
-        let mut raw = pk.to_vec();
-        raw.extend_from_slice(&[sum[0], sum[1], 3]);
-        (
-            base32_encode(&raw),
-            format!("{KEY_PREFIX}{}", base64_encode(&arr)),
-        )
+        (v3_hostname(&pk), encode_onion_secret(&arr))
     }
 }
 
