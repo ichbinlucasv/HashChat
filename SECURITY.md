@@ -90,6 +90,14 @@ informational advisories ignored in `.cargo/audit.toml`. The offline gate soft-s
 audit when the tool or advisory DB is missing so local/offline runs stay deterministic.
 No Tor daemon required for the gate itself.
 
+`curve25519-dalek` 4.1.3 is the version `ed25519-dalek` 2 and `x25519-dalek` 2
+pull in. RUSTSEC-2026-0620 is a wrong scalar multiply on that crate's AVX-512
+backend. Version 4.1.3 compiles that backend only on nightly, and the x-only
+multiply used for X25519 is not in the bug. This repository and CI build on
+stable, so the bad backend is not in the binary. The advisory is listed in
+`.cargo/audit.toml` until those two crates can depend on `curve25519-dalek`
+5.1 or newer. Do not build the crypto crates with nightly.
+
 A duress passphrase (`:duress set`) triggers the same wipe when typed at the unlock prompt, and `:duress set decoy` opens a new empty profile after the wipe instead of failing; see THREATMODEL.md for what that does and does not cover.
 
 The dead-man switch (`:deadman set N`) runs the same wipe at startup if the store has not been unlocked for N days. It only fires when HashChat is started; if the program is never run again, nothing happens.
@@ -145,6 +153,20 @@ authoritative restart path for contacts/ratchets/pending is `state.enc`.
 **Android chat send:** the text box calls `chatSend`. Rust (`android_chat`) refuses until a signed, onion-bound contact link has been confirmed (paste the link, then `verify` or paste it again). The plaintext is padded and sealed as a v3 frame with an empty hint, under the directional double ratchet, and held in memory (64 frames). The shell is told the frame is held on the device. Nothing in that line claims delivery or Tor. A low device posture, strict-mode failure, the decoy screen, a missing session, an unconfirmed session, a second contact, and the device's own link all refuse without sealing. Panic wipe drops the session and the identity. The identity is not written to disk, Android does not publish a contact link, and Android does not open a Tor circuit, so a peer cannot fetch these frames.
 
 **Android ratchet envelope:** `REAL-EXP-v2` stores the plaintext length outside the AES-GCM tag. Unwrap accepts that length only when the opened plaintext is exactly that many bytes plus the 16 zero bytes wrap adds. A flipped length returns an error. It does not truncate the ratchet state and it does not panic.
+
+## Per-contact queue onions
+
+On the desktop TUI, session blob v16 stores an `ED25519-V3` expanded secret
+and the peer's queue hostname for each verified contact, at most 16.
+`:listen` publishes each inbox with its own key. The offer is sealed in the
+existing ratchet (`HCQ1`, the hostname, and a signature) and is not shown as
+chat when the signature checks. A queue address that is not a valid v3 onion,
+or a queue record that does not parse, refuses the send. There is no fallback
+to the introduction onion in that case. A contact who has not offered a queue
+yet still uses the introduction onion. Extreme posture writes an empty book;
+memory keeps the keys until the session ends. Backups omit the book. Wipe
+zeroizes it. Android does not publish these services. Details and the limits
+that remain are in [`docs/CONTACT_QUEUES.md`](docs/CONTACT_QUEUES.md).
 
 ## Self-hosted relay
 

@@ -14,7 +14,7 @@ Everything lives in `hashchat_data/` next to the program and in the Tor hidden s
 
 ## What other parties can see
 
-A contact you message learns your onion address and your public keys, and can see message content and timing. Tor relays carry encrypted traffic and do not see content, but a network observer may see that you use Tor. Message contents are padded to fixed size classes (512 B up to 8 KiB), so a frame shows only which class a message falls in, but timing and the fact that you sent something are still visible to a contact and to anyone watching your connection. Send-time jitter and cover traffic are on the roadmap. Messages you send cannot be deleted from your contact's device.
+A contact you message learns an onion address and your public keys, and can see message content and timing. After both sides have verified each other, the desktop client offers a separate queue onion for that contact and later messages go there, so a different contact does not see that address (`docs/CONTACT_QUEUES.md`). The contact link and the one-time invite still contain the introduction onion and the long-term public keys, so anyone who already has that same link can still match it. Tor relays carry encrypted traffic and do not see content, but a network observer may see that you use Tor. Message contents are padded to fixed size classes (512 B up to 8 KiB), so a frame shows only which class a message falls in, but timing and the fact that you sent something are still visible to a contact and to anyone watching your connection. Send-time jitter is optional. Cover traffic is still on the roadmap. Messages you send cannot be deleted from your contact's device. Android does not publish queue onions.
 
 ## Your rights under GDPR and LGPD
 
