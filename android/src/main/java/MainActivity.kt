@@ -164,6 +164,13 @@ object HashChatNative {
     external fun chatLastNotice(): String
     external fun chatSecurityLine(): String
     external fun chatStartupLine(): String
+    // Chat session owned by Rust. Kotlin Keystore-wraps chatExport() into
+    // chat.enc. Null means leave the file alone. Empty means delete it.
+    // Extreme / strict: chatSetEphemeral(true) and the file is deleted
+    // without being unwrapped.
+    external fun chatExport(): ByteArray?
+    external fun chatLoad(plain: ByteArray): String
+    external fun chatSetEphemeral(on: Boolean)
 
     // Combined Kotlin + JNI strict mode (authoritative for refusal decisions).
     // Expands the old stub with real root detection, dangerous props via reflection + files,
@@ -350,6 +357,9 @@ class MainActivity : AppCompatActivity() {
                 if (notice.isNotEmpty()) {
                     Toast.makeText(this, notice, Toast.LENGTH_LONG).show()
                 }
+                // The ratchet has already moved. Write the wrapped session
+                // before this click returns so a kill cannot restore the old chain.
+                persistChat()
                 input.text.clear()
             }
         }
@@ -392,6 +402,7 @@ class MainActivity : AppCompatActivity() {
         }.apply { isDaemon = true }.start()
 
         loadPersistedMessages()
+        loadPersistedChat()
         addMessage(HashChatNative.chatStartupLine(), false)
         addMessage("Long-press a message for local actions.", false)
         updateTopBar(profileLabel(), barPosture("MAX PARANOID (Tails/Qubes recommended)"))
@@ -458,6 +469,60 @@ class MainActivity : AppCompatActivity() {
             plain.fill(0)
         }
     }
+
+    // chat.enc: Keystore unwrap in Kotlin, parse and MAC in Rust. Extreme
+    // and strict delete the file and do not unwrap it.
+    private fun loadPersistedChat() {
+        val refused = chatDiskRefused()
+        HashChatNative.chatSetEphemeral(refused)
+        val f = File(filesDir, "chat.enc")
+        if (refused) {
+            f.delete()
+            return
+        }
+        if (!f.exists()) return
+        val plain = try {
+            HashChatKeystore.decryptFromStorage(f.readBytes())
+        } catch (_: Exception) {
+            Toast.makeText(this, "Chat session could not be unwrapped", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val err = HashChatNative.chatLoad(plain)
+            if (err.isNotEmpty()) {
+                Toast.makeText(this, "Chat session not loaded", Toast.LENGTH_LONG).show()
+            }
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    // Save the session: encoded by Rust, wrapped by Keystore. An empty
+    // export deletes the file. A null export leaves it (nothing to replace,
+    // or the session could not be encoded).
+    private fun persistChat() {
+        val f = File(filesDir, "chat.enc")
+        if (chatDiskRefused()) {
+            HashChatNative.chatSetEphemeral(true)
+            f.delete()
+            return
+        }
+        val plain = HashChatNative.chatExport() ?: return
+        if (plain.isEmpty()) {
+            f.delete()
+            return
+        }
+        try {
+            f.writeBytes(HashChatKeystore.encryptForStorage(plain))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Chat session not saved", Toast.LENGTH_SHORT).show()
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    private fun chatDiskRefused(): Boolean =
+        extremeOn() || HashChatNative.isStrictModeEnabled()
 
     /**
      * Exact match to the TUI "a" contact/message actions menu.
@@ -791,6 +856,7 @@ class MainActivity : AppCompatActivity() {
         File(filesDir, "messages.enc").delete()
         File(filesDir, "groups.enc").delete()
         File(filesDir, "group_sender_keys.enc").delete()
+        File(filesDir, "chat.enc").delete()
         Toast.makeText(this, "PANIC WIPE executed (all material destroyed)", Toast.LENGTH_LONG).show()
         finish()
     }
@@ -1322,6 +1388,7 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         persistMessages()
+        persistChat()
         clearSensitiveScreenState()
     }
 

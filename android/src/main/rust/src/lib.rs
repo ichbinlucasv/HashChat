@@ -11,7 +11,7 @@
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jboolean, jbyteArray, jint};
 use jni::JNIEnv;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use argon2::{
@@ -27,7 +27,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use hashchat_rust::android_chat::{self, AndroidChat, ChatRole};
+use hashchat_rust::android_chat::{self, AndroidChat, ChatPersistError, ChatRole};
 use hashchat_rust::device_export::{self, CarryRefusal, DeviceExportRefusal, DeviceImportRefusal};
 use hashchat_rust::device_posture::{self, DeviceSignals};
 use hashchat_rust::group_store::{GroupBook, GroupBookError};
@@ -815,12 +815,16 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_profileRefusalLabel(
 
 // ============================================================================
 // Text-box send. Rust decides. The shell passes the typed line and renders
-// `chatLastLine` / `chatLastNotice`. It does not pass a key, and a sealed
-// frame stays in this process until a transport exists. The decoy screen
-// cannot bind a contact or seal.
+// `chatLastLine` / `chatLastNotice`. It does not pass a key. A sealed frame
+// stays on the device until a transport exists. `chatExport` / `chatLoad`
+// are the Keystore-wrapped session (`chat.enc`); this crate does not write
+// the file. The decoy screen cannot bind a contact or seal.
 // ============================================================================
 
 static ANDROID_CHAT: Mutex<Option<AndroidChat>> = Mutex::new(None);
+
+/// Extreme or strict. Export is empty and load refuses. Set by the shell.
+static CHAT_EPHEMERAL: AtomicBool = AtomicBool::new(false);
 
 struct ChatUiState {
     line: String,
@@ -835,7 +839,9 @@ static CHAT_UI: Mutex<ChatUiState> = Mutex::new(ChatUiState {
 fn with_chat<R>(f: impl FnOnce(&mut AndroidChat) -> R) -> R {
     let mut guard = lock(&ANDROID_CHAT);
     if guard.is_none() {
-        *guard = Some(AndroidChat::generate().unwrap_or_else(|_| AndroidChat::empty()));
+        let mut chat = AndroidChat::generate().unwrap_or_else(|_| AndroidChat::empty());
+        chat.set_ephemeral(CHAT_EPHEMERAL.load(Ordering::Acquire));
+        *guard = Some(chat);
     }
     let chat = guard.as_mut().expect("android chat is inserted above");
     f(chat)
@@ -920,7 +926,107 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_chatStartupLine(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jni::sys::jstring {
-    string_to_jstring(&mut env, android_chat::STARTUP_LINE)
+    let line = lock(&ANDROID_CHAT)
+        .as_ref()
+        .and_then(AndroidChat::startup_hint)
+        .unwrap_or(android_chat::STARTUP_LINE);
+    string_to_jstring(&mut env, line)
+}
+
+/// `true` when the wrapped file must not be written. Memory is unchanged.
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatSetEphemeral(
+    _env: JNIEnv,
+    _class: JClass,
+    on: jboolean,
+) {
+    let on = on != 0;
+    CHAT_EPHEMERAL.store(on, Ordering::Release);
+    if let Some(chat) = lock(&ANDROID_CHAT).as_mut() {
+        chat.set_ephemeral(on);
+    }
+}
+
+/// Plaintext session for Keystore wrapping.
+///
+/// Null when there is no session yet, or the session cannot be encoded:
+/// the shell leaves `chat.enc` alone. An empty array means the file should
+/// be deleted (ephemeral, or a session with no identity).
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatExport(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jbyteArray {
+    let mut guard = lock(&ANDROID_CHAT);
+    let Some(chat) = guard.as_mut() else {
+        return std::ptr::null_mut();
+    };
+    chat.set_ephemeral(CHAT_EPHEMERAL.load(Ordering::Acquire));
+    let Some(mut bytes) = chat.export() else {
+        return std::ptr::null_mut();
+    };
+    let arr = vec_to_java_byte_array(&mut env, &bytes);
+    bytes.zeroize();
+    arr
+}
+
+/// Install a Keystore-unwrapped session. Returns "" on success, or a fixed
+/// error label. A refusal leaves the in-memory session as it was.
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatLoad(
+    mut env: JNIEnv,
+    _class: JClass,
+    plain: jbyteArray,
+) -> jni::sys::jstring {
+    let label = if CHAT_EPHEMERAL.load(Ordering::Acquire) {
+        ChatPersistError::Refused.label()
+    } else {
+        match jni_blob(plain, &mut env, android_chat::MAX_CHAT_BLOB) {
+            BlobRead::TooLarge => ChatPersistError::TooLarge.label(),
+            BlobRead::Absent => ChatPersistError::Malformed.label(),
+            BlobRead::Bytes(mut bytes) => {
+                let mut incoming = AndroidChat::empty();
+                let loaded = incoming.load(&bytes);
+                bytes.zeroize();
+                match loaded {
+                    Ok(()) if CHAT_EPHEMERAL.load(Ordering::Acquire) => {
+                        ChatPersistError::Refused.label()
+                    }
+                    Ok(()) => {
+                        *lock(&ANDROID_CHAT) = Some(incoming);
+                        ""
+                    }
+                    Err(err) => err.label(),
+                }
+            }
+        }
+    };
+    string_to_jstring(&mut env, label)
+}
+
+enum BlobRead {
+    Absent,
+    TooLarge,
+    Bytes(Zeroizing<Vec<u8>>),
+}
+
+/// Copy a Java array that is within `max`. Does not allocate an oversize array.
+fn jni_blob(raw: jbyteArray, env: &mut JNIEnv, max: usize) -> BlobRead {
+    if raw.is_null() {
+        return BlobRead::Absent;
+    }
+    let arr = unsafe { wrap_byte_array(raw) };
+    let len = usize::try_from(env.get_array_length(&arr).unwrap_or(-1)).unwrap_or(usize::MAX);
+    if len == 0 {
+        return BlobRead::Absent;
+    }
+    if len > max {
+        return BlobRead::TooLarge;
+    }
+    match copy_capped(env, raw, max) {
+        Some(bytes) => BlobRead::Bytes(bytes),
+        None => BlobRead::Absent,
+    }
 }
 
 #[no_mangle]
