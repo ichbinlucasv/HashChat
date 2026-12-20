@@ -119,6 +119,13 @@ fn tcp_up(host: &str, port: u16, ms: u64) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(ms)).is_ok()
 }
 
+/// True when loopback SOCKS answers a no-auth greeting within `ms`.
+///
+/// Does not CONNECT and does not send a destination. Non-loopback is false.
+pub fn socks5_reachable(host: &str, port: u16, ms: u64) -> bool {
+    is_loopback_host(host) && socks5_probe_ok(host, port, ms)
+}
+
 /// SOCKS5 greeting probe: connect, offer no-auth only, accept only `\x05\x00`.
 ///
 /// Fail-closed: non-loopback, connect failure, short read, or any other reply
