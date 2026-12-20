@@ -9,27 +9,29 @@
 //! A contact session is a directional double ratchet bootstrapped from a
 //! signed, onion-bound contact link and this process's long-term identity.
 //! Send refuses until that session exists and the user has confirmed the
-//! security code. A sealed frame is held until a transport exists. This build
-//! does not open a Tor circuit, so a successful send is not described as
-//! delivered.
+//! security code. [`AndroidChat::submit`] seals and holds the frame.
+//! [`AndroidChat::flush_held`] then hands held frames to a loopback Tor
+//! SOCKS proxy. A SOCKS accept is not a delivery receipt. This build does
+//! not publish a hidden service, so a peer cannot reply to the onion in
+//! this device's own contact link.
 //!
 //! [`AndroidChat::export`] is the plaintext encoding the shell wraps with the
 //! Android Keystore before `chat.enc`. This crate does not write that file.
-//! The encoding holds the identity seed, the contact link, the ratchet and
-//! the held ciphertext, then an HMAC-SHA256. The MAC key is HKDF from the
-//! seed, so a torn or flipped file fails closed and is not installed. Message
-//! plaintext is not in the encoding. Extreme and a strict posture set the
-//! session ephemeral: export is empty, and the shell deletes the file without
-//! loading it.
+//! The encoding holds the identity seed, the local onion key, the contact
+//! link, the ratchet and the held ciphertext, then an HMAC-SHA256. The MAC
+//! key is HKDF from the seed, so a torn or flipped file fails closed and is
+//! not installed. Message plaintext is not in the encoding. Extreme and a
+//! strict posture set the session ephemeral: export is empty, and the shell
+//! deletes the file without loading it.
 //!
-//! Limits, on purpose: one contact at a time; the held frames are not a relay
-//! and not a hidden-service send; a peer can open a frame only after
-//! bootstrapping from this device's static keys, which this device does not
-//! publish as a contact link. The Keystore key is the one the app already
-//! uses for other books, and it does not ask for a biometric. A kill after
-//! the ratchet advances and before the shell finishes the write can restore
-//! the previous blob and reuse a message key. Two live copies of the same
-//! blob can reuse keys if both send.
+//! Limits, on purpose: one contact at a time; the send path is not a relay
+//! and does not publish the local onion; a peer can open a frame only after
+//! bootstrapping from this device's contact link (`my-contact`). The
+//! Keystore key is the one the app already uses for other books, and it
+//! does not ask for a biometric. A kill after the ratchet advances and
+//! before the shell finishes the write can restore the previous blob and
+//! reuse a message key. Two live copies of the same blob can reuse keys if
+//! both send.
 
 use std::collections::VecDeque;
 
@@ -39,10 +41,16 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::android_tor::{
+    first_reachable_socks, isolation_for_peer, send_sealed_frame, FlushReport, SOCKS_HOST,
+    SOCKS_PORTS,
+};
 use crate::contact_link::{
-    bootstrap_ratchet_from_signed_link, parse_signed_contact_link, sas_fingerprint, SignedContact,
+    bootstrap_ratchet_from_signed_link, format_bound_contact_link, parse_signed_contact_link,
+    sas_fingerprint, SignedContact,
 };
 use crate::longterm_identity::LongTermIdentity;
+use crate::onion_binding::{generate_onion_identity, onion_host_for_key};
 use crate::padding::pad;
 use crate::ratchet::{build_wire_aad_v3, encrypt_with_key, DoubleRatchet, MAX_SKIPPED_KEYS};
 use crate::session_persist::MAX_PENDING_FRAMES;
@@ -58,7 +66,7 @@ pub const MAX_LINK_BYTES: usize = 1024;
 
 /// Shown once when the chat screen opens. No transport claim.
 pub const STARTUP_LINE: &str =
-    "Paste a signed contact link to add one contact. Chat is sealed only after you confirm the security code, and it stays on this device.";
+    "Type my-contact to share this device's signed link. Paste a signed contact link to add one contact. Chat is sealed only after you confirm the security code.";
 
 /// The decoy screen must not touch the contact session. The shell asks first.
 pub const DECOY_LINE: &str = "Not sent. The decoy screen does not send.";
@@ -80,18 +88,31 @@ const LINE_SEAL_FAILED: &str = "Not sent. Sealing failed. Nothing was queued.";
 const LINE_SEAL_LOST: &str = "Not sent. The contact session was dropped. Nothing was queued.";
 const LINE_NOT_A_CONTACT: &str = "Not sent. This build accepts a signed contact link only.";
 const LINE_POSTURE: &str = "Not sent. This device refuses it.";
-const HELD_NOTICE: &str = "Sealed for the contact. Held on this device. Not delivered: this build does not open a Tor circuit.";
+const HELD_NOTICE: &str =
+    "Sealed for the contact. Held on this device. Tor SOCKS on loopback did not accept it.";
+const HANDED_NOTICE: &str =
+    "Handed to the local Tor SOCKS proxy. This is not a delivery receipt. This device does not publish an onion, so a reply cannot arrive yet.";
+const LINE_RETRY_NONE: &str = "No held frames. Nothing was sent.";
+/// Retry command answer. The shell flushes after this line.
+pub const LINE_RETRY: &str = "Trying held frames.";
+const LINE_MY_CONTACT: &str =
+    "Your signed contact link is in the notice. This device does not publish that onion, so a reply cannot arrive yet.";
+const LINE_MY_CONTACT_FAIL: &str = "Contact link unavailable. Nothing was sent.";
 
 /// Shown when a confirmed session was restored from the wrapped file.
 const RESTORED_VERIFIED: &str =
-    "Contact session restored on this device. A sealed message stays here and is not delivered.";
+    "Contact session restored on this device. Held frames stay until Tor SOCKS accepts them.";
 
 /// Shown when an unconfirmed contact was restored from the wrapped file.
 const RESTORED_UNVERIFIED: &str =
     "Contact restored on this device. Confirm the security code before sending. Nothing is delivered.";
 
-/// Encoding magic. Not a secret.
-const BLOB_MAGIC: &[u8] = b"HCACT1";
+/// Encoding magic for the current blob. Not a secret.
+const BLOB_MAGIC: &[u8] = b"HCACT2";
+/// Previous blob. Load accepts it and mints a local onion key.
+const BLOB_MAGIC_V1: &[u8] = b"HCACT1";
+/// Longest `ED25519-V3:` spec stored in the blob.
+const MAX_ONION_KEY_BYTES: usize = 128;
 const MAC_LEN: usize = 32;
 /// HKDF salt for the blob MAC key. Domain-separated from the identity seed.
 const MAC_SALT: &[u8] = b"HashChat-android-chat-v1";
@@ -105,6 +126,8 @@ pub const MAX_CHAT_BLOB: usize = BLOB_MAGIC.len()
     + 1
     + 32
     + 2
+    + MAX_ONION_KEY_BYTES
+    + 2
     + MAX_LINK_BYTES
     + 4
     + MAX_RATCHET_BYTES
@@ -112,12 +135,13 @@ pub const MAX_CHAT_BLOB: usize = BLOB_MAGIC.len()
     + MAX_OUTBOUND * (2 + MAX_FRAMED_V3_BYTES)
     + MAC_LEN;
 
-const MIN_CHAT_BLOB: usize = BLOB_MAGIC.len() + 1 + 32 + 2 + 2 + MAC_LEN;
+const MIN_CHAT_BLOB: usize = BLOB_MAGIC_V1.len() + 1 + 32 + 2 + 2 + MAC_LEN;
 
 const _: () = assert!(MAX_LINK_BYTES <= u16::MAX as usize);
 const _: () = assert!(MAX_FRAMED_V3_BYTES <= u16::MAX as usize);
 const _: () = assert!(MAX_OUTBOUND <= u16::MAX as usize);
 const _: () = assert!(MAX_RATCHET_BYTES <= u32::MAX as usize);
+const _: () = assert!(MAX_ONION_KEY_BYTES <= u16::MAX as usize);
 const _: () = assert!(MIN_CHAT_BLOB <= MAX_CHAT_BLOB);
 
 /// Why a blob was not installed. Labels are fixed strings.
@@ -198,6 +222,51 @@ impl Drop for HeldFrame {
     }
 }
 
+/// Local onion key used only to sign this device's contact link. The
+/// hostname is not published as a hidden service in this build.
+struct LocalOnion {
+    host: String,
+    key: String,
+}
+
+impl Drop for LocalOnion {
+    fn drop(&mut self) {
+        self.host.zeroize();
+        self.key.zeroize();
+    }
+}
+
+impl LocalOnion {
+    fn generate() -> Option<Self> {
+        let (host, key) = generate_onion_identity()?;
+        Self::from_parts(host, key)
+    }
+
+    fn from_parts(host: String, key: String) -> Option<Self> {
+        if key.is_empty() || key.len() > MAX_ONION_KEY_BYTES {
+            let mut host = host;
+            let mut key = key;
+            host.zeroize();
+            key.zeroize();
+            return None;
+        }
+        let derived = onion_host_for_key(key.as_bytes())?;
+        if derived != host {
+            let mut host = host;
+            let mut key = key;
+            host.zeroize();
+            key.zeroize();
+            return None;
+        }
+        Some(Self { host, key })
+    }
+
+    fn from_key(key: String) -> Option<Self> {
+        let host = onion_host_for_key(key.as_bytes())?;
+        Self::from_parts(host, key)
+    }
+}
+
 struct LoadedContact {
     x25519: [u8; 32],
     ed25519: [u8; 32],
@@ -264,6 +333,7 @@ impl LoadedContact {
 /// Android chat session. The shell wraps [`AndroidChat::export`] before disk.
 pub struct AndroidChat {
     identity: Option<LongTermIdentity>,
+    onion: Option<LocalOnion>,
     contact: Option<LoadedContact>,
     outbound: VecDeque<HeldFrame>,
     /// Extreme or strict: [`AndroidChat::export`] is empty and [`AndroidChat::load`] refuses.
@@ -281,6 +351,7 @@ impl AndroidChat {
     pub fn empty() -> Self {
         Self {
             identity: None,
+            onion: None,
             contact: None,
             outbound: VecDeque::new(),
             ephemeral: false,
@@ -295,8 +366,10 @@ impl AndroidChat {
         if weak {
             return None;
         }
+        let onion = LocalOnion::generate()?;
         Some(Self {
             identity: Some(identity),
+            onion: Some(onion),
             contact: None,
             outbound: VecDeque::new(),
             ephemeral: false,
@@ -339,6 +412,7 @@ impl AndroidChat {
         }
         let decoded = decode_session(raw)?;
         self.identity = Some(decoded.identity);
+        self.onion = Some(decoded.onion);
         self.contact = decoded.contact;
         self.outbound = decoded.outbound;
         Ok(())
@@ -359,6 +433,124 @@ impl AndroidChat {
         Some(std::mem::take(&mut held.bytes))
     }
 
+    /// Hand held frames to loopback Tor SOCKS on the default ports.
+    pub fn flush_held(&mut self) -> FlushReport {
+        self.flush_held_via(SOCKS_HOST, &SOCKS_PORTS)
+    }
+
+    /// Hand held frames through `host`:`ports`. A non-loopback host is
+    /// refused and the queue is left unchanged. Oldest frame first; the
+    /// flush stops at the first SOCKS failure so order is kept.
+    pub fn flush_held_via(&mut self, host: &str, ports: &[u16]) -> FlushReport {
+        let held_now = self.outbound.len();
+        if held_now == 0 || !self.contact_verified() {
+            return FlushReport {
+                handed: 0,
+                held: held_now,
+                tor_down: false,
+            };
+        }
+        let Some(port) = first_reachable_socks(host, ports) else {
+            return FlushReport {
+                handed: 0,
+                held: held_now,
+                tor_down: true,
+            };
+        };
+        let Some(identity) = self.identity.as_ref() else {
+            return FlushReport {
+                handed: 0,
+                held: held_now,
+                tor_down: false,
+            };
+        };
+        let Some(contact) = self.contact.as_ref() else {
+            return FlushReport {
+                handed: 0,
+                held: held_now,
+                tor_down: false,
+            };
+        };
+        let mut seed = identity.seed_bytes();
+        let contact_id = hex_lower(&contact.x25519);
+        let isol = isolation_for_peer(&contact_id, &seed);
+        seed.zeroize();
+        let mut onion = contact.onion.clone();
+        let mut handed = 0usize;
+        while let Some(front) = self.outbound.front() {
+            let mut frame = front.bytes.clone();
+            match send_sealed_frame(host, port, &onion, &frame, &isol) {
+                Ok(()) => {
+                    if self
+                        .outbound
+                        .front()
+                        .is_some_and(|held| held.bytes == frame)
+                    {
+                        let _ = self.take_outbound();
+                    }
+                    handed += 1;
+                }
+                Err(_) => {
+                    frame.zeroize();
+                    break;
+                }
+            }
+            frame.zeroize();
+        }
+        onion.zeroize();
+        FlushReport {
+            handed,
+            held: self.outbound.len(),
+            tor_down: false,
+        }
+    }
+
+    /// Rewrite a submit turn after [`AndroidChat::flush_held`]. The sealed
+    /// plaintext is taken from the held-line prefix so the transcript can
+    /// say whether that frame left the queue. Counts only otherwise.
+    pub fn describe_flush(
+        &self,
+        turn: &ChatTurn,
+        report: FlushReport,
+        sealed_text: &str,
+    ) -> ChatTurn {
+        if turn.role == ChatRole::Mine {
+            if report.held == 0 && report.handed > 0 {
+                return ChatTurn {
+                    role: ChatRole::Mine,
+                    line: format!("(handed to Tor) {sealed_text}"),
+                    notice: HANDED_NOTICE.to_string(),
+                };
+            }
+            return ChatTurn {
+                role: ChatRole::Mine,
+                line: format!("(held on this device) {sealed_text}"),
+                notice: HELD_NOTICE.to_string(),
+            };
+        }
+        if turn.line == LINE_RETRY {
+            let notice = if report.tor_down {
+                "Tor SOCKS on loopback did not answer. Held frames stay here.".to_string()
+            } else if report.held == 0 {
+                format!(
+                    "Handed {} frame(s) to the local Tor SOCKS proxy. This is not a delivery receipt.",
+                    report.handed
+                )
+            } else {
+                format!(
+                    "Handed {} frame(s) to Tor SOCKS. {} still held.",
+                    report.handed, report.held
+                )
+            };
+            return system(LINE_RETRY, &notice);
+        }
+        ChatTurn {
+            role: turn.role,
+            line: turn.line.clone(),
+            notice: turn.notice.clone(),
+        }
+    }
+
     /// Drop the contact, the held frames and the identity. A new identity is
     /// generated when the CSPRNG works. The old static key is not kept.
     pub fn wipe(&mut self) {
@@ -366,7 +558,24 @@ impl AndroidChat {
         self.contact = None;
         self.outbound.clear();
         self.identity = LongTermIdentity::generate().ok();
+        self.onion = self.identity.as_ref().and_then(|_| LocalOnion::generate());
+        if self.onion.is_none() {
+            self.identity = None;
+        }
         self.ephemeral = ephemeral;
+    }
+
+    /// True when a contact is loaded and the security code was confirmed.
+    pub fn contact_verified(&self) -> bool {
+        self.contact.as_ref().is_some_and(|c| c.verified)
+    }
+
+    /// This device's onion-bound contact link. The shell may show it so a
+    /// peer can add this identity. It is not written to the transcript.
+    pub fn own_contact_link(&self) -> Option<String> {
+        let identity = self.identity.as_ref()?;
+        let onion = self.onion.as_ref()?;
+        format_bound_contact_link(identity, &onion.host, onion.key.as_bytes()).ok()
     }
 
     /// Long-press security line. Carries the security code when a contact is
@@ -382,7 +591,7 @@ impl AndroidChat {
         let n = self.outbound.len();
         if contact.verified {
             format!(
-                "Security code {}. Verified on this device. {} sealed frames are held here. They have not been sent.",
+                "Security code {}. Verified on this device. {} sealed frames are held here until Tor SOCKS accepts them.",
                 contact.sas, n
             )
         } else {
@@ -415,11 +624,34 @@ impl AndroidChat {
         if has_ascii_prefix(text, "hashchat://") {
             return system(LINE_NOT_A_CONTACT, "");
         }
+        if is_command(text, "my-contact") {
+            return self.my_contact();
+        }
+        if is_command(text, "retry") {
+            return self.retry_line();
+        }
         if text.eq_ignore_ascii_case("verify") && self.contact.as_ref().is_none_or(|c| !c.verified)
         {
             return self.confirm();
         }
         self.seal_text(text)
+    }
+
+    fn my_contact(&self) -> ChatTurn {
+        match self.own_contact_link() {
+            Some(link) => system(LINE_MY_CONTACT, &link),
+            None => system(LINE_MY_CONTACT_FAIL, ""),
+        }
+    }
+
+    fn retry_line(&self) -> ChatTurn {
+        if !self.contact_verified() {
+            return system(LINE_NEED_CONFIRM, "");
+        }
+        if self.outbound.is_empty() {
+            return system(LINE_RETRY_NONE, "");
+        }
+        system(LINE_RETRY, "")
     }
 
     fn confirm(&mut self) -> ChatTurn {
@@ -533,6 +765,7 @@ impl AndroidChat {
 
 struct DecodedSession {
     identity: LongTermIdentity,
+    onion: LocalOnion,
     contact: Option<LoadedContact>,
     outbound: VecDeque<HeldFrame>,
 }
@@ -567,12 +800,25 @@ fn scrub(buf: &mut Vec<u8>) {
 
 fn encode_session(chat: &AndroidChat) -> Option<Zeroizing<Vec<u8>>> {
     let id = chat.identity.as_ref()?;
+    let onion = chat.onion.as_ref()?;
     let mut seed = id.seed_bytes();
     let mut body = Vec::new();
     body.extend_from_slice(BLOB_MAGIC);
     let verified = chat.contact.as_ref().is_some_and(|c| c.verified);
     body.push(u8::from(verified));
     body.extend_from_slice(&seed);
+    let Ok(key_len) = u16::try_from(onion.key.len()) else {
+        seed.zeroize();
+        scrub(&mut body);
+        return None;
+    };
+    if onion.key.is_empty() || onion.key.len() > MAX_ONION_KEY_BYTES {
+        seed.zeroize();
+        scrub(&mut body);
+        return None;
+    }
+    body.extend_from_slice(&key_len.to_be_bytes());
+    body.extend_from_slice(onion.key.as_bytes());
 
     if let Some(contact) = chat.contact.as_ref() {
         let parsed = parse_signed_contact_link(&contact.link).ok();
@@ -654,15 +900,25 @@ fn decode_session(raw: &[u8]) -> Result<DecodedSession, ChatPersistError> {
     if raw.len() > MAX_CHAT_BLOB {
         return Err(ChatPersistError::TooLarge);
     }
-    if raw.len() < MIN_CHAT_BLOB || &raw[..BLOB_MAGIC.len()] != BLOB_MAGIC {
+    if raw.len() < MIN_CHAT_BLOB {
         return Err(ChatPersistError::Malformed);
     }
+    let v2 = raw.starts_with(BLOB_MAGIC);
+    let v1 = raw.starts_with(BLOB_MAGIC_V1);
+    if !v2 && !v1 {
+        return Err(ChatPersistError::Malformed);
+    }
+    let magic_len = if v2 {
+        BLOB_MAGIC.len()
+    } else {
+        BLOB_MAGIC_V1.len()
+    };
     let mac_at = raw.len() - MAC_LEN;
     let covered = &raw[..mac_at];
     let tag = &raw[mac_at..];
     let mut reader = BlobReader {
         raw: covered,
-        pos: BLOB_MAGIC.len(),
+        pos: magic_len,
     };
     let flags = reader.u8()?;
     if flags > 1 {
@@ -680,6 +936,35 @@ fn decode_session(raw: &[u8]) -> Result<DecodedSession, ChatPersistError> {
         return Err(ChatPersistError::Malformed);
     }
     let identity = LongTermIdentity::from_seed(seed);
+    seed.zeroize();
+
+    let onion = if v2 {
+        let key_len = reader.u16()? as usize;
+        if key_len == 0 {
+            return Err(ChatPersistError::Malformed);
+        }
+        if key_len > MAX_ONION_KEY_BYTES {
+            return Err(ChatPersistError::TooLarge);
+        }
+        let key_bytes = reader.take(key_len)?.to_vec();
+        let key = match String::from_utf8(key_bytes) {
+            Ok(key) => key,
+            Err(err) => {
+                let mut bytes = err.into_bytes();
+                bytes.zeroize();
+                return Err(ChatPersistError::Malformed);
+            }
+        };
+        match LocalOnion::from_key(key) {
+            Some(onion) => onion,
+            None => return Err(ChatPersistError::Malformed),
+        }
+    } else {
+        match LocalOnion::generate() {
+            Some(onion) => onion,
+            None => return Err(ChatPersistError::Refused),
+        }
+    };
 
     let link_len = reader.u16()? as usize;
     if link_len > MAX_LINK_BYTES {
@@ -691,6 +976,7 @@ fn decode_session(raw: &[u8]) -> Result<DecodedSession, ChatPersistError> {
         }
         return Ok(DecodedSession {
             identity,
+            onion,
             contact: None,
             outbound: VecDeque::new(),
         });
@@ -777,6 +1063,7 @@ fn decode_session(raw: &[u8]) -> Result<DecodedSession, ChatPersistError> {
     let sas = sas_fingerprint(&peer.ed25519, &peer.x25519, &peer.onion);
     Ok(DecodedSession {
         identity,
+        onion,
         contact: Some(LoadedContact {
             x25519: peer.x25519,
             ed25519: peer.ed25519,
@@ -854,8 +1141,23 @@ fn system(line: &str, notice: &str) -> ChatTurn {
 
 fn confirm_notice(sas: &str) -> String {
     format!(
-        "Security code {sas} is confirmed on this device. The next message is sealed and held here. It is not sent."
+        "Security code {sas} is confirmed on this device. The next message is sealed, then handed to Tor only if loopback SOCKS accepts it."
     )
+}
+
+fn is_command(text: &str, name: &str) -> bool {
+    let trimmed = text.strip_prefix(':').unwrap_or(text);
+    trimmed.eq_ignore_ascii_case(name)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn bind_notice(sas: &str) -> String {
@@ -978,15 +1280,14 @@ mod tests {
         assert_eq!(sent.line, "(held on this device) hello");
         assert!(!sent.line.contains("Tor"));
         assert!(!sent.line.contains("E2EE"));
-        assert!(sent.notice.contains("Not delivered"));
+        assert!(sent.notice.contains("Held on this device"));
         let frame = alice.take_outbound().unwrap();
         assert!(alice.take_outbound().is_none());
         assert!(!frame.windows(b"hello".len()).any(|w| w == b"hello"));
 
-        let alice_id = LongTermIdentity::from_seed([0x11; 32]);
-        let (alice_onion, alice_key) = onion_and_key(8);
-        let alice_link =
-            format_bound_contact_link(&alice_id, &alice_onion, alice_key.as_bytes()).unwrap();
+        let alice_link = alice.own_contact_link().unwrap();
+        let parsed_own = parse_signed_contact_link(&alice_link).unwrap();
+        assert!(parsed_own.onion_bound);
         let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &alice_link).unwrap();
         assert_eq!(open_on(&mut bob_ratchet, &frame), b"hello");
 
@@ -1076,10 +1377,7 @@ mod tests {
         assert_eq!(alice.submit("overflow", false).line, LINE_QUEUE_FULL);
         assert_eq!(alice.outbound_len(), MAX_OUTBOUND);
 
-        let alice_id = LongTermIdentity::from_seed([0x16; 32]);
-        let (alice_onion, alice_key) = onion_and_key(17);
-        let alice_link =
-            format_bound_contact_link(&alice_id, &alice_onion, alice_key.as_bytes()).unwrap();
+        let alice_link = alice.own_contact_link().unwrap();
         let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &alice_link).unwrap();
         for i in 0..MAX_OUTBOUND {
             let frame = alice.take_outbound().unwrap();
@@ -1156,7 +1454,7 @@ mod tests {
         let line = alice.security_line();
         assert!(line.contains("Verified"));
         assert!(line.contains('1'));
-        assert!(line.contains("not been sent") || line.contains("They have not been sent"));
+        assert!(line.contains("held here until Tor SOCKS accepts them"));
     }
 
     #[test]
@@ -1199,6 +1497,9 @@ mod tests {
         body.extend_from_slice(BLOB_MAGIC);
         body.push(flags);
         body.extend_from_slice(seed);
+        let (_, key) = crate::onion_binding::generate_onion_identity().unwrap();
+        body.extend_from_slice(&(u16::try_from(key.len()).unwrap()).to_be_bytes());
+        body.extend_from_slice(key.as_bytes());
         body.extend_from_slice(after_seed);
         let tag = chat_mac(seed, &body);
         body.extend_from_slice(&tag);
@@ -1226,7 +1527,7 @@ mod tests {
         assert!(alice.startup_hint().unwrap().contains("Confirm"));
         assert!(!alice.startup_hint().unwrap().contains(&onion));
         alice.submit("verify", false);
-        assert!(alice.startup_hint().unwrap().contains("not delivered"));
+        assert!(alice.startup_hint().unwrap().contains("Held frames"));
         alice.submit("hello", false);
         let blob = alice.export().unwrap();
         assert!(!blob.windows(b"hello".len()).any(|w| w == b"hello"));
@@ -1234,11 +1535,16 @@ mod tests {
             .windows(bob_link.len())
             .any(|w| w == bob_link.as_bytes()));
         let public = alice.x25519_public();
+        let own_link = alice.own_contact_link().unwrap();
         let held = alice.take_outbound().unwrap();
 
         let mut restored = AndroidChat::empty();
         restored.load(&blob).unwrap();
         assert_eq!(restored.x25519_public(), public);
+        assert_eq!(
+            restored.own_contact_link().as_deref(),
+            Some(own_link.as_str())
+        );
         assert_eq!(restored.outbound_len(), 1);
         assert_eq!(restored.export().unwrap().as_slice(), blob.as_slice());
         assert!(restored.security_line().contains("Verified"));
@@ -1247,11 +1553,7 @@ mod tests {
         let frame = restored.take_outbound().unwrap();
         assert_eq!(frame, held);
 
-        let alice_id = LongTermIdentity::from_seed([0x51; 32]);
-        let (alice_onion, alice_key) = onion_and_key(32);
-        let alice_link =
-            format_bound_contact_link(&alice_id, &alice_onion, alice_key.as_bytes()).unwrap();
-        let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &alice_link).unwrap();
+        let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &own_link).unwrap();
         assert_eq!(open_on(&mut bob_ratchet, &frame), b"hello");
 
         assert_eq!(restored.submit("next", false).role, ChatRole::Mine);
@@ -1299,7 +1601,12 @@ mod tests {
         assert_eq!(alice.outbound_len(), 1);
 
         let mut link_flip = blob.to_vec();
-        link_flip[BLOB_MAGIC.len() + 1 + 32 + 8] ^= 0x01;
+        let key_len = u16::from_be_bytes([
+            link_flip[BLOB_MAGIC.len() + 1 + 32],
+            link_flip[BLOB_MAGIC.len() + 1 + 32 + 1],
+        ]) as usize;
+        let link_at = BLOB_MAGIC.len() + 1 + 32 + 2 + key_len + 2;
+        link_flip[link_at] ^= 0x01;
         resign(&mut link_flip);
         let mut fresh = AndroidChat::empty();
         assert_eq!(
@@ -1362,5 +1669,171 @@ mod tests {
         assert!(alice.is_ephemeral());
         assert!(alice.export().unwrap().is_empty());
         assert!(alice.x25519_public().is_some());
+    }
+
+    #[test]
+    fn my_contact_notice_carries_a_bound_link_and_the_line_does_not() {
+        let mut alice = chat_with([0x61; 32]);
+        let turn = alice.submit("my-contact", false);
+        assert_eq!(turn.line, LINE_MY_CONTACT);
+        assert!(!turn.line.contains("hashchat://"));
+        assert!(!turn.line.contains(".onion"));
+        let parsed = parse_signed_contact_link(&turn.notice).unwrap();
+        assert!(parsed.onion_bound);
+        assert_eq!(parsed.x25519, alice.x25519_public().unwrap());
+        let again = alice.submit(":my-contact", false);
+        assert_eq!(again.notice, turn.notice);
+        let mut empty = AndroidChat::empty();
+        assert_eq!(empty.submit("my-contact", false).line, LINE_NO_IDENTITY);
+    }
+
+    #[test]
+    fn retry_is_not_sealed_as_a_message() {
+        let mut alice = chat_with([0x62; 32]);
+        let (_, link, _) = bound_link([0x63; 32], 40);
+        alice.submit(&link, false);
+        alice.submit("verify", false);
+        assert_eq!(alice.submit("retry", false).line, LINE_RETRY_NONE);
+        assert_eq!(alice.outbound_len(), 0);
+        alice.submit("hello", false);
+        assert_eq!(alice.submit(":retry", false).line, LINE_RETRY);
+        assert_eq!(alice.outbound_len(), 1);
+    }
+
+    #[test]
+    fn flush_refuses_non_loopback_and_keeps_the_queue_when_socks_is_down() {
+        let mut alice = chat_with([0x64; 32]);
+        let (_, link, _) = bound_link([0x65; 32], 41);
+        alice.submit(&link, false);
+        alice.submit("verify", false);
+        alice.submit("hold me", false);
+        let refused = alice.flush_held_via("8.8.8.8", &[9050]);
+        assert_eq!(refused.handed, 0);
+        assert_eq!(refused.held, 1);
+        assert!(refused.tor_down);
+        let down = alice.flush_held_via("127.0.0.1", &[1]);
+        assert_eq!(down.handed, 0);
+        assert_eq!(down.held, 1);
+        assert!(down.tor_down);
+        assert_eq!(alice.outbound_len(), 1);
+        let turn = ChatTurn {
+            role: ChatRole::Mine,
+            line: "(held on this device) hold me".into(),
+            notice: String::new(),
+        };
+        let shown = alice.describe_flush(&turn, down, "hold me");
+        assert_eq!(shown.line, "(held on this device) hold me");
+        assert!(!shown.line.contains(&link));
+    }
+
+    #[test]
+    fn flush_hands_held_frames_to_loopback_socks_in_order() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let mut alice = chat_with([0x66; 32]);
+        let (bob, link, onion) = bound_link([0x67; 32], 42);
+        alice.submit(&link, false);
+        alice.submit("verify", false);
+        alice.submit("one", false);
+        alice.submit("two", false);
+        let own = alice.own_contact_link().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expect_onion = format!("{onion}.onion");
+        let handle = thread::spawn(move || {
+            let mut frames = Vec::new();
+            // One greeting probe, then one connection per frame.
+            let (mut probe, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 3];
+            probe.read_exact(&mut greet).unwrap();
+            probe.write_all(&[0x05, 0x00]).unwrap();
+            drop(probe);
+            for _ in 0..2 {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut greet = [0u8; 3];
+                client.read_exact(&mut greet).unwrap();
+                assert_eq!(greet, [0x05, 0x01, 0x02]);
+                client.write_all(&[0x05, 0x02]).unwrap();
+                let mut ver = [0u8; 1];
+                client.read_exact(&mut ver).unwrap();
+                let mut ulen = [0u8; 1];
+                client.read_exact(&mut ulen).unwrap();
+                let mut ubuf = vec![0u8; ulen[0] as usize];
+                client.read_exact(&mut ubuf).unwrap();
+                let mut plen = [0u8; 1];
+                client.read_exact(&mut plen).unwrap();
+                let mut pbuf = vec![0u8; plen[0] as usize];
+                client.read_exact(&mut pbuf).unwrap();
+                client.write_all(&[0x01, 0x00]).unwrap();
+                let mut hdr = [0u8; 4];
+                client.read_exact(&mut hdr).unwrap();
+                let mut ln = [0u8; 1];
+                client.read_exact(&mut ln).unwrap();
+                let mut host = vec![0u8; ln[0] as usize];
+                client.read_exact(&mut host).unwrap();
+                let mut portb = [0u8; 2];
+                client.read_exact(&mut portb).unwrap();
+                assert_eq!(host, expect_onion.as_bytes());
+                assert_eq!(portb, 80u16.to_be_bytes());
+                client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .unwrap();
+                let mut lenb = [0u8; 2];
+                client.read_exact(&mut lenb).unwrap();
+                let n = u16::from_be_bytes(lenb) as usize;
+                let mut body = vec![0u8; n];
+                client.read_exact(&mut body).unwrap();
+                frames.push(body);
+            }
+            frames
+        });
+
+        let report = alice.flush_held_via("127.0.0.1", &[port]);
+        assert_eq!(report.handed, 2);
+        assert_eq!(report.held, 0);
+        assert!(!report.tor_down);
+        assert_eq!(alice.outbound_len(), 0);
+        let frames = handle.join().unwrap();
+        let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &own).unwrap();
+        assert_eq!(open_on(&mut bob_ratchet, &frames[0]), b"one");
+        assert_eq!(open_on(&mut bob_ratchet, &frames[1]), b"two");
+        let turn = ChatTurn {
+            role: ChatRole::Mine,
+            line: "(held on this device) two".into(),
+            notice: String::new(),
+        };
+        let shown = alice.describe_flush(&turn, report, "two");
+        assert_eq!(shown.line, "(handed to Tor) two");
+        assert!(shown.notice.contains("not a delivery receipt"));
+        assert!(!shown.notice.contains(&onion));
+    }
+
+    #[test]
+    fn a_v1_blob_loads_and_gains_an_onion_key() {
+        let seed = [0x68u8; 32];
+        let mut body = Vec::new();
+        body.extend_from_slice(BLOB_MAGIC_V1);
+        body.push(0);
+        body.extend_from_slice(&seed);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let tag = chat_mac(&seed, &body);
+        body.extend_from_slice(&tag);
+        let mut chat = AndroidChat::empty();
+        chat.load(&body).unwrap();
+        assert_eq!(
+            chat.x25519_public(),
+            Some(LongTermIdentity::from_seed(seed).x25519_public_bytes())
+        );
+        let link = chat.own_contact_link().unwrap();
+        assert!(parse_signed_contact_link(&link).unwrap().onion_bound);
+        let exported = chat.export().unwrap();
+        assert!(exported.starts_with(BLOB_MAGIC));
+        let mut again = AndroidChat::empty();
+        again.load(&exported).unwrap();
+        assert_eq!(again.own_contact_link().as_deref(), Some(link.as_str()));
     }
 }

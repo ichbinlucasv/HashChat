@@ -2,6 +2,8 @@ use zeroize::Zeroize;
 
 /// Android text-box send: a confirmed contact session, or a refusal.
 pub mod android_chat;
+/// Android outbound Tor: loopback SOCKS only, fail-closed.
+pub mod android_tor;
 pub mod backup;
 mod binary_check;
 mod bridges;
@@ -120,9 +122,9 @@ pub use session_persist::{
 pub use term_sanitize::{is_terminal_safe, sanitize_for_terminal};
 pub use tor_socks::{
     is_loopback_host, is_onion_destination, probe as tor_probe, read_framed_u16,
-    read_framed_u16_max, socks5_connect_with_auth, socks5_send, socks_isolation_credentials,
-    socks_isolation_for_contact, socks_isolation_for_onion, write_framed_u16, SocksIsolationCreds,
-    TorProbe, MAX_SOCKS_FRAME,
+    read_framed_u16_max, socks5_connect_with_auth, socks5_reachable, socks5_send,
+    socks_isolation_credentials, socks_isolation_for_contact, socks_isolation_for_onion,
+    write_framed_u16, SocksIsolationCreds, TorProbe, MAX_SOCKS_FRAME,
 };
 pub use unlock_backoff::{unlock_backoff_delay_secs, UnlockBackoffPolicy};
 pub use wipe_settings::WipeSettings;
