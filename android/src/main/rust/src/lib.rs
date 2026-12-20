@@ -815,10 +815,11 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_profileRefusalLabel(
 
 // ============================================================================
 // Text-box send. Rust decides. The shell passes the typed line and renders
-// `chatLastLine` / `chatLastNotice`. It does not pass a key. A sealed frame
-// stays on the device until a transport exists. `chatExport` / `chatLoad`
-// are the Keystore-wrapped session (`chat.enc`); this crate does not write
-// the file. The decoy screen cannot bind a contact or seal.
+// `chatLastLine` / `chatLastNotice`. It does not pass a key. After a seal,
+// Rust tries loopback Tor SOCKS. A SOCKS accept is not a delivery receipt.
+// `chatExport` / `chatLoad` are the Keystore-wrapped session (`chat.enc`);
+// this crate does not write the file. The decoy screen cannot bind a
+// contact, seal, or flush.
 // ============================================================================
 
 static ANDROID_CHAT: Mutex<Option<AndroidChat>> = Mutex::new(None);
@@ -874,8 +875,19 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_chatSend(
         return 0;
     }
     let mut raw = jstring_to_string(&mut env, text);
-    let turn = with_chat(|chat| chat.submit(&raw, posture_refuses != 0));
+    if with_profile(|profile| profile.extreme()) && is_my_contact_command(&raw) {
+        raw.zeroize();
+        store_chat_ui("Contact link refused on this profile.", "");
+        return 0;
+    }
+    let mut sealed = raw.trim().to_string();
+    let decoy = with_profile(|profile| profile.is_decoy());
+    let turn = with_chat(|chat| {
+        let turn = chat.submit(&raw, posture_refuses != 0);
+        maybe_flush_chat(chat, turn, &sealed, posture_refuses != 0, decoy)
+    });
     raw.zeroize();
+    sealed.zeroize();
     let code = if turn.line.is_empty() {
         -1
     } else {
@@ -886,6 +898,52 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_chatSend(
     };
     store_chat_ui(&turn.line, &turn.notice);
     code
+}
+
+fn is_my_contact_command(raw: &str) -> bool {
+    let text = raw.trim();
+    let text = text.strip_prefix(':').unwrap_or(text);
+    text.eq_ignore_ascii_case("my-contact")
+}
+
+fn maybe_flush_chat(
+    chat: &mut AndroidChat,
+    turn: hashchat_rust::android_chat::ChatTurn,
+    sealed: &str,
+    posture_refuses: bool,
+    decoy: bool,
+) -> hashchat_rust::android_chat::ChatTurn {
+    if posture_refuses || decoy {
+        return turn;
+    }
+    let retry = turn.line == android_chat::LINE_RETRY;
+    if !(turn.role == ChatRole::Mine || retry) {
+        return turn;
+    }
+    if !chat.contact_verified() || chat.outbound_len() == 0 {
+        return turn;
+    }
+    let report = chat.flush_held();
+    chat.describe_flush(&turn, report, sealed)
+}
+
+/// Flush held frames to loopback Tor SOCKS. Returns the number still held.
+/// Decoy, Extreme contact-link rules, and a refusing posture leave the queue.
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatFlushHeld(
+    _env: JNIEnv,
+    _class: JClass,
+    posture_refuses: jboolean,
+) -> jint {
+    if posture_refuses != 0 || with_profile(|profile| profile.is_decoy()) {
+        return with_chat(|chat| chat.outbound_len() as jint);
+    }
+    with_chat(|chat| {
+        if chat.contact_verified() && chat.outbound_len() > 0 {
+            let _ = chat.flush_held();
+        }
+        chat.outbound_len() as jint
+    })
 }
 
 #[no_mangle]

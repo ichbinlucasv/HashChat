@@ -17,7 +17,7 @@ import java.io.File
 
 // === JNI bridge to the Rust core (ratchet, AES-GCM, wipe, voice framing) ===
 // Chat send is `chatSend`: Rust seals for a confirmed contact or refuses.
-// The shell does not pass a key and does not describe an unsent frame as delivered.
+// The shell does not pass a key. A handed-to-Tor line is not a delivery receipt.
 object HashChatNative {
     init {
         System.loadLibrary("hashchat_android")   // built from android/src/main/rust/
@@ -171,6 +171,9 @@ object HashChatNative {
     external fun chatExport(): ByteArray?
     external fun chatLoad(plain: ByteArray): String
     external fun chatSetEphemeral(on: Boolean)
+    // Hands held frames to loopback Tor SOCKS. Returns how many remain.
+    // A SOCKS accept is not a delivery receipt.
+    external fun chatFlushHeld(postureRefuses: Boolean): Int
 
     // Combined Kotlin + JNI strict mode (authoritative for refusal decisions).
     // Expands the old stub with real root detection, dangerous props via reflection + files,
@@ -403,6 +406,7 @@ class MainActivity : AppCompatActivity() {
 
         loadPersistedMessages()
         loadPersistedChat()
+        flushHeldChat()
         addMessage(HashChatNative.chatStartupLine(), false)
         addMessage("Long-press a message for local actions.", false)
         updateTopBar(profileLabel(), barPosture("MAX PARANOID (Tails/Qubes recommended)"))
@@ -523,6 +527,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun chatDiskRefused(): Boolean =
         extremeOn() || HashChatNative.isStrictModeEnabled()
+
+    // Ask Rust to hand held frames to loopback Tor SOCKS. The shell does
+    // not open a socket and does not rewrite the transcript line.
+    private fun flushHeldChat() {
+        val refuses = HashChatNative.shouldRefuseInStrictMode("send") ||
+            !isActionAllowedInPosture("send")
+        HashChatNative.chatFlushHeld(refuses)
+        persistChat()
+    }
 
     /**
      * Exact match to the TUI "a" contact/message actions menu.
@@ -1383,6 +1396,7 @@ class MainActivity : AppCompatActivity() {
         if (!isActionAllowedInPosture("any")) {
             Toast.makeText(this, "Security posture changed: $securityPosture", Toast.LENGTH_LONG).show()
         }
+        flushHeldChat()
     }
 
     override fun onPause() {
