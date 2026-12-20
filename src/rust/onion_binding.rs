@@ -93,6 +93,43 @@ pub fn verify_binding(onion: &str, ed25519: &[u8; 32], x25519: &[u8; 32], sig: &
     .is_ok()
 }
 
+/// Fresh Tor v3 onion identity for a client that is not publishing yet.
+///
+/// Returns the hostname with `.onion` and the `ED25519-V3:` secret spec.
+/// The secret is the SHA-512 expansion of a 32-byte seed, matching Tor.
+/// The caller must keep the spec secret and zeroize it when done.
+pub fn generate_onion_identity() -> Option<(String, String)> {
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).ok()?;
+    let out = onion_identity_from_seed(&seed);
+    seed.zeroize();
+    Some(out)
+}
+
+/// Hostname with `.onion` for a stored `ED25519-V3:` spec. `None` if the
+/// spec is malformed.
+pub fn onion_host_for_key(onion_key_spec: &[u8]) -> Option<String> {
+    let spec = std::str::from_utf8(onion_key_spec).ok()?;
+    let mut arr = decode_onion_secret(spec)?;
+    let esk = ExpandedSecretKey::from_bytes(&arr);
+    arr.zeroize();
+    let pk = VerifyingKey::from(&esk).to_bytes();
+    Some(format!("{}.onion", v3_hostname(&pk)))
+}
+
+fn onion_identity_from_seed(seed: &[u8; 32]) -> (String, String) {
+    use sha2::{Digest, Sha512};
+    let digest = Sha512::digest(seed);
+    let mut expanded = [0u8; 64];
+    expanded.copy_from_slice(&digest);
+    let esk = ExpandedSecretKey::from_bytes(&expanded);
+    let pk = VerifyingKey::from(&esk).to_bytes();
+    let host = format!("{}.onion", v3_hostname(&pk));
+    let spec = encode_onion_secret(&expanded);
+    expanded.zeroize();
+    (host, spec)
+}
+
 /// 56-character v3 hostname (no `.onion`) for a service public key.
 pub(crate) fn v3_hostname(pubkey: &[u8; 32]) -> String {
     let sum = v3_checksum(pubkey);
@@ -292,5 +329,23 @@ mod tests {
         assert!(sign_binding(b"ED25519-V3:AAAA", &ed, &x).is_none());
         assert!(sign_binding(b"RSA1024:AAAA", &ed, &x).is_none());
         assert!(sign_binding(&[0xff, 0xfe], &ed, &x).is_none());
+    }
+
+    #[test]
+    fn generated_onion_key_matches_its_hostname() {
+        let (host, spec) = generate_onion_identity().expect("csprng");
+        assert!(host.ends_with(".onion"));
+        assert!(onion_public_key(&host).is_some());
+        assert_eq!(
+            onion_host_for_key(spec.as_bytes()).as_deref(),
+            Some(host.as_str())
+        );
+        let (ed, x) = ([3u8; 32], [4u8; 32]);
+        let (sig, pk) = sign_binding(spec.as_bytes(), &ed, &x).unwrap();
+        assert_eq!(Some(pk), onion_public_key(&host));
+        assert!(verify_binding(&host, &ed, &x, &sig));
+        assert!(onion_host_for_key(b"ED25519-V3:AAAA").is_none());
+        let (other, _) = generate_onion_identity().expect("csprng");
+        assert_ne!(host, other);
     }
 }
