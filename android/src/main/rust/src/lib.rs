@@ -946,6 +946,22 @@ pub extern "C" fn Java_chat_hashchat_HashChatNative_chatFlushHeld(
     })
 }
 
+/// One inbound plaintext, or empty. The shell shows it and then persists.
+/// A frame that does not open is dropped. Nothing here is logged.
+#[no_mangle]
+pub extern "C" fn Java_chat_hashchat_HashChatNative_chatPollInbound(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jni::sys::jstring {
+    if with_profile(|profile| profile.is_decoy()) {
+        return string_to_jstring(&mut env, "");
+    }
+    let mut line = with_chat(|chat| chat.poll_inbound()).unwrap_or_default();
+    let js = string_to_jstring(&mut env, &line);
+    line.zeroize();
+    js
+}
+
 #[no_mangle]
 pub extern "C" fn Java_chat_hashchat_HashChatNative_chatLastLine(
     mut env: JNIEnv,

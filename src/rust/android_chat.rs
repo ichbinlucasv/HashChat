@@ -11,9 +11,11 @@
 //! Send refuses until that session exists and the user has confirmed the
 //! security code. [`AndroidChat::submit`] seals and holds the frame.
 //! [`AndroidChat::flush_held`] then hands held frames to a loopback Tor
-//! SOCKS proxy. A SOCKS accept is not a delivery receipt. This build does
-//! not publish a hidden service, so a peer cannot reply to the onion in
-//! this device's own contact link.
+//! SOCKS proxy. A SOCKS accept is not a delivery receipt. [`AndroidChat::listen`]
+//! publishes the local onion on loopback ControlPort `9051` after SAFECOOKIE.
+//! A reply can arrive only while that listener stays up. ControlPort down,
+//! a missing cookie, Extreme, and a published name that is not this device's
+//! onion all refuse, and nothing is published.
 //!
 //! [`AndroidChat::export`] is the plaintext encoding the shell wraps with the
 //! Android Keystore before `chat.enc`. This crate does not write that file.
@@ -25,8 +27,9 @@
 //! deletes the file without loading it.
 //!
 //! Limits, on purpose: one contact at a time; the send path is not a relay
-//! and does not publish the local onion; a peer can open a frame only after
-//! bootstrapping from this device's contact link (`my-contact`). The
+//! and does not publish a per-contact queue onion; a peer can open a frame
+//! only after bootstrapping from this device's contact link (`my-contact`).
+//! The listener is the introduction onion only. The
 //! Keystore key is the one the app already uses for other books, and it
 //! does not ask for a biometric. A kill after the ratchet advances and
 //! before the shell finishes the write can restore the previous blob and
@@ -49,9 +52,10 @@ use crate::contact_link::{
     bootstrap_ratchet_from_signed_link, format_bound_contact_link, parse_signed_contact_link,
     sas_fingerprint, SignedContact,
 };
+use crate::hidden_service::{start_hidden_service_with_key, HiddenService};
 use crate::longterm_identity::LongTermIdentity;
 use crate::onion_binding::{generate_onion_identity, onion_host_for_key};
-use crate::padding::pad;
+use crate::padding::{pad, unpad};
 use crate::ratchet::{build_wire_aad_v3, encrypt_with_key, DoubleRatchet, MAX_SKIPPED_KEYS};
 use crate::session_persist::MAX_PENDING_FRAMES;
 use crate::wire::{
@@ -66,7 +70,7 @@ pub const MAX_LINK_BYTES: usize = 1024;
 
 /// Shown once when the chat screen opens. No transport claim.
 pub const STARTUP_LINE: &str =
-    "Type my-contact to share this device's signed link. Paste a signed contact link to add one contact. Chat is sealed only after you confirm the security code.";
+    "Type my-contact to share this device's signed link. Type listen to publish this device's onion. Paste a signed contact link to add one contact. Chat is sealed only after you confirm the security code.";
 
 /// The decoy screen must not touch the contact session. The shell asks first.
 pub const DECOY_LINE: &str = "Not sent. The decoy screen does not send.";
@@ -91,13 +95,28 @@ const LINE_POSTURE: &str = "Not sent. This device refuses it.";
 const HELD_NOTICE: &str =
     "Sealed for the contact. Held on this device. Tor SOCKS on loopback did not accept it.";
 const HANDED_NOTICE: &str =
-    "Handed to the local Tor SOCKS proxy. This is not a delivery receipt. This device does not publish an onion, so a reply cannot arrive yet.";
+    "Handed to the local Tor SOCKS proxy. This is not a delivery receipt. This device is not listening, so a reply cannot arrive yet.";
+const HANDED_LISTENING_NOTICE: &str =
+    "Handed to the local Tor SOCKS proxy. This is not a delivery receipt. This device is listening, so a reply can arrive while listen stays up.";
 const LINE_RETRY_NONE: &str = "No held frames. Nothing was sent.";
 /// Retry command answer. The shell flushes after this line.
 pub const LINE_RETRY: &str = "Trying held frames.";
 const LINE_MY_CONTACT: &str =
-    "Your signed contact link is in the notice. This device does not publish that onion, so a reply cannot arrive yet.";
+    "Your signed contact link is in the notice. This device is not listening, so a reply cannot arrive yet.";
+const LINE_MY_CONTACT_LISTENING: &str =
+    "Your signed contact link is in the notice. This device is listening, so a reply can arrive while listen stays up.";
 const LINE_MY_CONTACT_FAIL: &str = "Contact link unavailable. Nothing was sent.";
+const LINE_LISTEN_OK: &str =
+    "Listening on this device's onion. A reply can arrive while this stays up.";
+const LINE_LISTEN_ALREADY: &str = "Already listening. Nothing new was published.";
+const LINE_LISTEN_REFUSED: &str =
+    "Listen refused. Tor ControlPort on loopback did not publish this onion. Nothing was published.";
+const LINE_LISTEN_MISMATCH: &str =
+    "Listen refused. Tor published a different onion. The listener was dropped.";
+const LINE_LISTEN_EXTREME: &str = "Listen refused on this profile. Nothing was published.";
+/// Loopback ControlPort. The host is never resolved through DNS.
+const CONTROL_HOST: &str = "127.0.0.1";
+const CONTROL_PORT: u16 = 9051;
 
 /// Shown when a confirmed session was restored from the wrapped file.
 const RESTORED_VERIFIED: &str =
@@ -222,8 +241,8 @@ impl Drop for HeldFrame {
     }
 }
 
-/// Local onion key used only to sign this device's contact link. The
-/// hostname is not published as a hidden service in this build.
+/// Local onion key used to sign this device's contact link and, after
+/// `listen`, to publish that same hostname.
 struct LocalOnion {
     host: String,
     key: String,
@@ -336,6 +355,8 @@ pub struct AndroidChat {
     onion: Option<LocalOnion>,
     contact: Option<LoadedContact>,
     outbound: VecDeque<HeldFrame>,
+    /// Live hidden service. Dropping it closes ControlPort and Tor forgets the onion.
+    listener: Option<HiddenService>,
     /// Extreme or strict: [`AndroidChat::export`] is empty and [`AndroidChat::load`] refuses.
     ephemeral: bool,
 }
@@ -354,6 +375,7 @@ impl AndroidChat {
             onion: None,
             contact: None,
             outbound: VecDeque::new(),
+            listener: None,
             ephemeral: false,
         }
     }
@@ -372,6 +394,7 @@ impl AndroidChat {
             onion: Some(onion),
             contact: None,
             outbound: VecDeque::new(),
+            listener: None,
             ephemeral: false,
         })
     }
@@ -379,6 +402,9 @@ impl AndroidChat {
     /// Extreme or strict. Export becomes empty; load refuses. Memory is kept.
     pub fn set_ephemeral(&mut self, on: bool) {
         self.ephemeral = on;
+        if on {
+            self.listener = None;
+        }
     }
 
     pub fn is_ephemeral(&self) -> bool {
@@ -411,11 +437,17 @@ impl AndroidChat {
             return Err(ChatPersistError::Refused);
         }
         let decoded = decode_session(raw)?;
+        self.listener = None;
         self.identity = Some(decoded.identity);
         self.onion = Some(decoded.onion);
         self.contact = decoded.contact;
         self.outbound = decoded.outbound;
         Ok(())
+    }
+
+    /// True while the introduction onion is published.
+    pub fn listening(&self) -> bool {
+        self.listener.is_some()
     }
 
     /// Static X25519 public of the process identity, if there is one.
@@ -519,7 +551,11 @@ impl AndroidChat {
                 return ChatTurn {
                     role: ChatRole::Mine,
                     line: format!("(handed to Tor) {sealed_text}"),
-                    notice: HANDED_NOTICE.to_string(),
+                    notice: if self.listening() {
+                        HANDED_LISTENING_NOTICE.to_string()
+                    } else {
+                        HANDED_NOTICE.to_string()
+                    },
                 };
             }
             return ChatTurn {
@@ -557,6 +593,7 @@ impl AndroidChat {
         let ephemeral = self.ephemeral;
         self.contact = None;
         self.outbound.clear();
+        self.listener = None;
         self.identity = LongTermIdentity::generate().ok();
         self.onion = self.identity.as_ref().and_then(|_| LocalOnion::generate());
         if self.onion.is_none() {
@@ -630,6 +667,9 @@ impl AndroidChat {
         if is_command(text, "retry") {
             return self.retry_line();
         }
+        if is_command(text, "listen") {
+            return self.listen();
+        }
         if text.eq_ignore_ascii_case("verify") && self.contact.as_ref().is_none_or(|c| !c.verified)
         {
             return self.confirm();
@@ -639,9 +679,97 @@ impl AndroidChat {
 
     fn my_contact(&self) -> ChatTurn {
         match self.own_contact_link() {
+            Some(link) if self.listening() => system(LINE_MY_CONTACT_LISTENING, &link),
             Some(link) => system(LINE_MY_CONTACT, &link),
             None => system(LINE_MY_CONTACT_FAIL, ""),
         }
+    }
+
+    /// Publish this device's introduction onion on loopback ControlPort.
+    ///
+    /// Fail-closed: Extreme, a missing identity, a down ControlPort, a
+    /// refused cookie, and a ServiceID that is not this device's onion all
+    /// leave the listener empty. The onion and the key are not logged.
+    fn listen(&mut self) -> ChatTurn {
+        if self.ephemeral {
+            return system(LINE_LISTEN_EXTREME, "");
+        }
+        if self.listener.is_some() {
+            return system(LINE_LISTEN_ALREADY, "");
+        }
+        let Some(onion) = self.onion.as_ref() else {
+            return system(LINE_NO_IDENTITY, "");
+        };
+        let expected = onion.host.clone();
+        let mut key = onion.key.as_bytes().to_vec();
+        let started = start_hidden_service_with_key(CONTROL_HOST, CONTROL_PORT, Some(&key));
+        key.zeroize();
+        match started {
+            Ok((service, mut returned)) => {
+                returned.zeroize();
+                if service.onion != expected {
+                    drop(service);
+                    return system(LINE_LISTEN_MISMATCH, "");
+                }
+                self.listener = Some(service);
+                system(LINE_LISTEN_OK, "")
+            }
+            Err(_) => system(LINE_LISTEN_REFUSED, ""),
+        }
+    }
+
+    /// Open frames that arrived on the published onion.
+    ///
+    /// A frame that does not open is dropped. The ratchet moves only when
+    /// the frame opens. Plaintext is returned for the shell to show; it is
+    /// not logged here.
+    pub fn poll_inbound(&mut self) -> Option<String> {
+        loop {
+            let mut frame = self.listener.as_ref()?.try_recv()?;
+            let opened = self.open_inbound(&frame);
+            frame.zeroize();
+            if opened.is_some() {
+                return opened;
+            }
+        }
+    }
+
+    fn open_inbound(&mut self, frame: &[u8]) -> Option<String> {
+        let parsed = unframe_v3(frame).ok()?;
+        if !is_sealed_hint(&parsed.hint) {
+            return None;
+        }
+        let contact = self.contact.as_mut()?;
+        if !contact.verified {
+            return None;
+        }
+        let aad = build_wire_aad_v3(
+            &parsed.hint,
+            parsed.step,
+            parsed.epoch_start,
+            &parsed.sender_dh,
+        );
+        let remote = x25519_dalek::PublicKey::from(parsed.sender_dh);
+        let (mut padded, _) = contact
+            .ratchet
+            .try_recv_decrypt_epoch(
+                &remote,
+                parsed.step,
+                parsed.epoch_start,
+                &parsed.ciphertext,
+                &aad,
+            )
+            .ok()?;
+        let plain = unpad(&padded);
+        padded.zeroize();
+        let mut bytes = plain.ok()?;
+        let text = String::from_utf8(bytes.clone()).ok();
+        bytes.zeroize();
+        let text = text?;
+        if text.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        Some(text)
     }
 
     fn retry_line(&self) -> ChatTurn {
@@ -1835,5 +1963,39 @@ mod tests {
         let mut again = AndroidChat::empty();
         again.load(&exported).unwrap();
         assert_eq!(again.own_contact_link().as_deref(), Some(link.as_str()));
+    }
+
+    #[test]
+    fn listen_fails_closed_when_controlport_is_down() {
+        let mut alice = chat_with([0x71; 32]);
+        let turn = alice.submit("listen", false);
+        assert_eq!(turn.line, LINE_LISTEN_REFUSED);
+        assert!(!alice.listening());
+        assert!(!turn.line.contains(".onion"));
+        alice.set_ephemeral(true);
+        assert_eq!(alice.submit("listen", false).line, LINE_LISTEN_EXTREME);
+        assert!(!alice.listening());
+    }
+
+    #[test]
+    fn a_verified_contact_can_open_a_reply_frame() {
+        let mut alice = chat_with([0x72; 32]);
+        let (bob, link, _) = bound_link([0x73; 32], 44);
+        alice.submit(&link, false);
+        alice.submit("verify", false);
+        let alice_link = alice.own_contact_link().unwrap();
+        let (mut bob_ratchet, _) = bootstrap_ratchet_from_signed_link(&bob, &alice_link).unwrap();
+        let mut padded = pad(b"reply").unwrap();
+        let (mut msg_key, step) = bob_ratchet.ratchet_send();
+        let sender_dh = bob_ratchet.public_key().to_bytes();
+        let epoch_start = bob_ratchet.epoch_start();
+        let aad = build_wire_aad_v3(&[], step, epoch_start, &sender_dh);
+        let ct = encrypt_with_key(&msg_key, &padded, &aad).unwrap();
+        padded.zeroize();
+        msg_key.zeroize();
+        let frame = frame_v3_sealed(step, epoch_start, &sender_dh, &ct);
+        assert_eq!(alice.open_inbound(&frame).as_deref(), Some("reply"));
+        assert!(alice.open_inbound(&frame).is_none());
+        assert!(alice.open_inbound(b"not-a-frame").is_none());
     }
 }
