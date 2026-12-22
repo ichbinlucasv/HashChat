@@ -101,7 +101,7 @@ See [INSTALL.md](INSTALL.md) for Fedora / Ubuntu / Arch / Tails / Qubes walkthro
 
 **Clients**
 - Desktop: **Rust TUI** (`hashchat-tui --features tui`, black + gold) — **only recommended** path; two-peer: `:listen` → `:my-contact` / `:add-contact` → Tor SOCKS
-- Android shell over the Rust library. The text box seals for one confirmed contact and holds the frame on the device. It does not send over Tor, and the identity does not survive a restart (production two-device path still maturing)
+- Android shell over the Rust library. The text box seals for one confirmed contact. After a seal, Rust hands the frame to loopback Tor SOCKS when a local proxy answers. Type `listen` to publish this device's onion on loopback ControlPort `9051` after SAFECOOKIE. A reply can arrive only while that listener stays up. The session survives a restart under the Keystore wrap. Extreme and strict do not keep that file. Android still does not publish a per-contact queue onion and does not speak the relay.
 
 **Brand / packaging**
 - Logo 2 lockup + Flatpak hicolor icons (`branding/`, `flatpak/icons/hicolor/`)

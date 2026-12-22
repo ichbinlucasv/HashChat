@@ -174,6 +174,8 @@ object HashChatNative {
     // Hands held frames to loopback Tor SOCKS. Returns how many remain.
     // A SOCKS accept is not a delivery receipt.
     external fun chatFlushHeld(postureRefuses: Boolean): Int
+    // One inbound plaintext opened by Rust, or empty when nothing arrived.
+    external fun chatPollInbound(): String
 
     // Combined Kotlin + JNI strict mode (authoritative for refusal decisions).
     // Expands the old stub with real root detection, dangerous props via reflection + files,
@@ -407,6 +409,29 @@ class MainActivity : AppCompatActivity() {
         loadPersistedMessages()
         loadPersistedChat()
         flushHeldChat()
+        // Inbound frames are opened in Rust. This thread does not decrypt
+        // and does not invent a peer message. An empty poll is silence.
+        Thread {
+            try {
+                while (true) {
+                    val inbound = try {
+                        HashChatNative.chatPollInbound()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (inbound.isEmpty()) {
+                        try {
+                            Thread.sleep(400)
+                        } catch (_: Exception) {}
+                        continue
+                    }
+                    runOnUiThread {
+                        addMessage(inbound, false)
+                        persistChat()
+                    }
+                }
+            } catch (_: Exception) {}
+        }.apply { isDaemon = true }.start()
         addMessage(HashChatNative.chatStartupLine(), false)
         addMessage("Long-press a message for local actions.", false)
         updateTopBar(profileLabel(), barPosture("MAX PARANOID (Tails/Qubes recommended)"))
